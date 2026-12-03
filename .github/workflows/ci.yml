@@ -60,12 +60,6 @@ jobs:
           fi
           go build -ldflags="-s -w" -o conductor-${{ matrix.goos }}-${{ matrix.goarch }}${EXT} ./cmd/conductor
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: conductor-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: conductor-*
-
   lint:
     name: Lint
     runs-on: ubuntu-latest
