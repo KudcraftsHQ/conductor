@@ -107,6 +107,10 @@ type Worktree struct {
 	// work, and lifts the PR hold.
 	LastCommit     time.Time
 	DevRestartedAt time.Time
+	// DevManuallyStopped is true after `conductor t3 dev stop` until
+	// `conductor t3 dev restart` clears it. Prevents the watcher from
+	// restarting dev servers on bot/monitoring worktrees that don't need one.
+	DevManuallyStopped bool
 }
 
 // PRHold says why the worktree's dev server is held stopped, as "PR #12
@@ -257,7 +261,15 @@ func (d *Decider) Decide(worktrees []Worktree, snapshot *t3.ShellSnapshot) []Dec
 			// stopped. That is reversible, so it needs no thread to justify it,
 			// and it is the only thing a worktree like this can ever get here.
 			if !worktree.Hibernated && !worktree.Missing && !worktree.Provisioning {
-				if hold := worktree.PRHold(); hold != "" {
+				if worktree.DevManuallyStopped {
+					decisions = append(decisions, Decision{
+						Worktree:  worktree,
+						Action:    ActionNone,
+						Dev:       DevStop,
+						DevReason: "dev server was manually stopped",
+						Unhosted:  true,
+					})
+				} else if hold := worktree.PRHold(); hold != "" {
 					decisions = append(decisions, Decision{
 						Worktree:  worktree,
 						Action:    ActionNone,
@@ -362,6 +374,13 @@ func (d *Decider) Decide(worktrees []Worktree, snapshot *t3.ShellSnapshot) []Dec
 				// Finished work: stop now, whatever the threads say.
 				delete(d.settledSince, key)
 				decision.Dev, decision.DevReason = DevStop, decision.PRHold
+				break
+			}
+			if worktree.DevManuallyStopped {
+				// Explicitly stopped via `conductor t3 dev stop`: stay stopped
+				// until `conductor t3 dev restart` clears the marker.
+				delete(d.settledSince, key)
+				decision.Dev, decision.DevReason = DevStop, "dev server was manually stopped"
 				break
 			}
 			if reason, ok := d.liveIdleReason(snapshot, key, worktree, unsettled[key], now); ok {

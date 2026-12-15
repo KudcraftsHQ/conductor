@@ -663,7 +663,11 @@ var t3DevStatusCmd = &cobra.Command{
 		}
 		state := "running"
 		if tmux.DevServerStopped(project, wt.Branch) {
-			state = "stopped, waiting at the restart prompt"
+			if t3watch.IsDevManuallyStopped(wt.Path) {
+				state = "stopped (manual — watcher will not auto-start)"
+			} else {
+				state = "stopped, waiting at the restart prompt"
+			}
 		}
 		fmt.Printf("State:    %s\n", state)
 
@@ -710,10 +714,27 @@ var t3DevStopCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		// Record the manual stop first so the watcher won't race and restart it.
+		if err := t3watch.MarkDevStop(wt.Path); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not record manual stop for the watcher: %v\n", err)
+		}
 		if err := tmux.StopDevServer(project, wt.Branch); err != nil {
 			return err
 		}
-		fmt.Println("stopped — 'conductor t3 dev restart' brings it back")
+		// Give child processes a moment to exit on SIGINT, then clean up any
+		// lingering listeners on the worktree's ports (e.g. orphaned vite).
+		time.Sleep(1500 * time.Millisecond)
+		if len(wt.Ports) > 0 {
+			listeners := stray.ListenersByPort()
+			var pids []int
+			for _, port := range wt.Ports {
+				pids = append(pids, listeners[port]...)
+			}
+			if len(pids) > 0 {
+				stray.Kill(pids)
+			}
+		}
+		fmt.Println("stopped (pinned off) — 'conductor t3 dev restart' brings it back")
 		return nil
 	},
 }
