@@ -202,7 +202,7 @@ const DefaultTeardownConfirm = 12 * time.Second
 // DefaultDevIdleTimeout is how long an unsettled worktree may sit completely
 // idle (no running session, no thread updates, no commits or manual restarts)
 // before its dev server is stopped to free RAM/swap.
-const DefaultDevIdleTimeout = 4 * time.Hour
+const DefaultDevIdleTimeout = 2 * time.Hour
 
 // NewDecider returns a Decider with the given debounce and teardown cap.
 func NewDecider(debounce time.Duration, maxTeardowns int) *Decider {

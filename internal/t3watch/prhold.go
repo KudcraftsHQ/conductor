@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,33 +14,28 @@ import (
 	"github.com/hammashamzah/conductor/internal/lifecycle"
 )
 
-// PRRefreshInterval is how often each worktree's branch, last commit and PRs
-// are read again. The PR lists themselves come from the cache `conductor wt
-// ls` shares, so gh is asked at most once per repository per that cache's TTL.
-const PRRefreshInterval = time.Minute
+// PRRefreshInterval is how often each candidate worktree's last local commit
+// timestamp is refreshed (using fast local git, without calling `gh pr list`).
+const PRRefreshInterval = 5 * time.Minute
 
-// prFacts is the watcher's latest read of every candidate worktree's PR facts.
-// It is refreshed off the tick, so a slow gh never delays a pass.
+// prFacts caches each candidate worktree's local LastCommit timestamp off the
+// hot tick path so dev-idle checks never spawn `gh` or block reconciliation.
 type prFacts struct {
 	mu      sync.Mutex
-	byPath  map[string]lifecycle.BranchFacts
+	byPath  map[string]time.Time
 	at      time.Time
 	running bool
-	// held is the PR hold last logged per worktree, so engaging and lifting
-	// are each said once.
-	held map[string]string
 }
 
-// prCandidate is a worktree whose dev server the PR hold could apply to.
+// prCandidate is a worktree whose dev server idle-stop could apply to.
 func prCandidate(w Worktree) bool {
 	return !w.IsRoot && !w.Archived && !w.Hibernated && !w.Missing && w.Path != ""
 }
 
-// annotatePRs fills each candidate's PR, LastCommit and DevRestartedAt.
-//
-// The first pass reads synchronously, so `conductor t3 watch once` and a
-// freshly started daemon decide on real facts; later passes use the last read
-// and start the next one in the background when it is due.
+// annotatePRs fills each candidate's LastCommit (from local git) and
+// DevRestartedAt (from local state). It deliberately does not call `gh pr list`
+// so `conductor t3 watch` stays focused on local dev server / port / worktree
+// management with minimal CPU overhead.
 func (w *Watcher) annotatePRs(ctx context.Context, worktrees []Worktree) {
 	var paths []string
 	for _, wt := range worktrees {
@@ -65,7 +61,7 @@ func (w *Watcher) annotatePRs(ctx context.Context, worktrees []Worktree) {
 	}
 
 	p.mu.Lock()
-	facts := p.byPath
+	commits := p.byPath
 	p.mu.Unlock()
 	for i := range worktrees {
 		wt := &worktrees[i]
@@ -73,21 +69,14 @@ func (w *Watcher) annotatePRs(ctx context.Context, worktrees []Worktree) {
 			continue
 		}
 		wt.DevRestartedAt = devRestartedAt(wt.Path)
-		f, ok := facts[normalize(wt.Path)]
-		if !ok {
-			continue
-		}
-		wt.LastCommit = f.LastOwnCommit
-		if pr, ok := lifecycle.FinishedPR(f.PRs); ok {
-			wt.PR = &FinishedPR{Number: pr.Number, State: strings.ToLower(pr.State), At: pr.ClosedAt}
+		if at, ok := commits[normalize(wt.Path)]; ok {
+			wt.LastCommit = at
 		}
 	}
-	w.logPRHolds(worktrees)
 }
 
 func (w *Watcher) refreshPRs(ctx context.Context, paths []string) {
-	lookup := lifecycle.NewPRLookup()
-	out := make(map[string]lifecycle.BranchFacts, len(paths))
+	out := make(map[string]time.Time, len(paths))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
@@ -97,10 +86,11 @@ func (w *Watcher) refreshPRs(ctx context.Context, paths []string) {
 		go func(path string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			f := lookup.Worktree(ctx, path)
-			mu.Lock()
-			out[normalize(path)] = f
-			mu.Unlock()
+			if at := localLastCommit(ctx, path); !at.IsZero() {
+				mu.Lock()
+				out[normalize(path)] = at
+				mu.Unlock()
+			}
 		}(path)
 	}
 	wg.Wait()
@@ -111,31 +101,21 @@ func (w *Watcher) refreshPRs(ctx context.Context, paths []string) {
 	p.mu.Unlock()
 }
 
-// logPRHolds says when a worktree's PR hold engages and when it lifts.
-func (w *Watcher) logPRHolds(worktrees []Worktree) {
-	p := &w.prs
-	if p.held == nil {
-		p.held = make(map[string]string)
+func localLastCommit(ctx context.Context, path string) time.Time {
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", path, "log", "-1", "--format=%cI")
+	out, err := cmd.Output()
+	if err != nil {
+		return time.Time{}
 	}
-	for _, wt := range worktrees {
-		if !prCandidate(wt) {
-			continue // Hibernated or gone: nothing to say until it is back.
-		}
-		key, hold := wt.Key(), wt.PRHold()
-		switch was := p.held[key]; {
-		case hold != "" && hold != was:
-			w.logf("%s: %s — its dev server stays stopped until new work (a commit, a new PR, or 'conductor t3 dev restart')",
-				key, hold)
-			p.held[key] = hold
-		case hold == "" && was != "":
-			w.logf("%s: new work since %s — its dev server follows its threads again", key, was)
-			delete(p.held, key)
-		}
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(string(out)))
+	if err != nil {
+		return time.Time{}
 	}
+	return at
 }
 
 // MarkDevRestart records that somebody asked for the worktree's dev server by
-// hand, which lifts its PR hold. It must be written before the server is
+// hand, which lifts its idle stop. It must be written before the server is
 // started, or the watcher can stop it again in between.
 func MarkDevRestart(path string) error {
 	file := devRestartFile(path)
