@@ -221,7 +221,7 @@ func (w *Watcher) loop(ctx context.Context) {
 // a full T3 snapshot.
 const (
 	shellKickDelay    = 2 * time.Second
-	shellKickMinGap   = 15 * time.Second
+	shellKickMinGap   = 60 * time.Second
 	shellBackoffInit  = 15 * time.Second
 	shellBackoffMax   = 5 * time.Minute
 	shellStableWindow = 30 * time.Second
