@@ -69,6 +69,7 @@ func (w *Watcher) annotatePRs(ctx context.Context, worktrees []Worktree) {
 			continue
 		}
 		wt.DevRestartedAt = devRestartedAt(wt.Path)
+		wt.DevManuallyStopped = IsDevManuallyStopped(wt.Path)
 		if at, ok := commits[normalize(wt.Path)]; ok {
 			wt.LastCommit = at
 		}
@@ -115,14 +116,42 @@ func localLastCommit(ctx context.Context, path string) time.Time {
 }
 
 // MarkDevRestart records that somebody asked for the worktree's dev server by
-// hand, which lifts its idle stop. It must be written before the server is
-// started, or the watcher can stop it again in between.
+// hand, which lifts its idle stop and any manual stop. It must be written
+// before the server is started, or the watcher can stop it again in between.
 func MarkDevRestart(path string) error {
+	_ = ClearDevStop(path)
 	file := devRestartFile(path)
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(file, []byte(normalize(path)+"\n"), 0o644)
+}
+
+// MarkDevStop records that somebody explicitly stopped the worktree's dev
+// server via `conductor t3 dev stop`, so the watcher will not auto-start it
+// again until `conductor t3 dev restart` clears the marker.
+func MarkDevStop(path string) error {
+	file := devStopFile(path)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(file, []byte(normalize(path)+"\n"), 0o644)
+}
+
+// ClearDevStop removes any manual-stop marker for the worktree.
+func ClearDevStop(path string) error {
+	err := os.Remove(devStopFile(path))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// IsDevManuallyStopped reports whether `conductor t3 dev stop` pinned this
+// worktree's dev server stopped.
+func IsDevManuallyStopped(path string) bool {
+	_, err := os.Stat(devStopFile(path))
+	return err == nil
 }
 
 func devRestartedAt(path string) time.Time {
@@ -136,4 +165,9 @@ func devRestartedAt(path string) time.Time {
 func devRestartFile(path string) string {
 	sum := sha256.Sum256([]byte(normalize(path)))
 	return filepath.Join(lifecycle.StateDir(), "dev-restarts", hex.EncodeToString(sum[:8]))
+}
+
+func devStopFile(path string) string {
+	sum := sha256.Sum256([]byte(normalize(path)))
+	return filepath.Join(lifecycle.StateDir(), "dev-stops", hex.EncodeToString(sum[:8]))
 }
