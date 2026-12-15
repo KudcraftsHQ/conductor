@@ -17,6 +17,7 @@ var (
 	t3WatchInterval     time.Duration
 	t3WatchDebounce     time.Duration
 	t3WatchSettle       time.Duration
+	t3WatchDevIdle      time.Duration
 	t3WatchMaxTeardowns int
 	t3WatchDryRun       bool
 )
@@ -60,6 +61,7 @@ survive a deletion made by mistake.`,
 		watcher.DryRun = t3WatchDryRun
 		watcher.SetDebounce(t3WatchDebounce)
 		watcher.SetSettleDebounce(t3WatchSettle)
+		watcher.SetDevIdleTimeout(t3WatchDevIdle)
 		watcher.SetMaxTeardowns(t3WatchMaxTeardowns)
 
 		if err := watcher.Start(); err != nil {
@@ -105,6 +107,7 @@ var t3WatchOnceCmd = &cobra.Command{
 		watcher.DryRun = t3WatchDryRun
 		watcher.SetDebounce(t3WatchDebounce)
 		watcher.SetSettleDebounce(t3WatchSettle)
+		watcher.SetDevIdleTimeout(t3WatchDevIdle)
 		watcher.SetMaxTeardowns(t3WatchMaxTeardowns)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -124,6 +127,8 @@ func init() {
 		"Refuse to remove more than this many worktrees in one pass")
 	t3WatchCmd.Flags().DurationVar(&t3WatchSettle, "settle-debounce", t3watch.DefaultSettleDebounce,
 		"How long every thread on a worktree must stay settled before its dev server stops")
+	t3WatchCmd.Flags().DurationVar(&t3WatchDevIdle, "dev-idle-timeout", t3watch.DefaultDevIdleTimeout,
+		"Stop an unsettled worktree's dev server after this much idle time (0 disables)")
 	t3WatchCmd.Flags().BoolVar(&t3WatchDryRun, "dry-run", false, "Report what would change without changing it")
 
 	t3WatchOnceCmd.Flags().DurationVar(&t3WatchDebounce, "debounce", t3watch.DefaultDebounce,
@@ -134,6 +139,8 @@ func init() {
 	// on settled worktrees straight away unless told otherwise.
 	t3WatchOnceCmd.Flags().DurationVar(&t3WatchSettle, "settle-debounce", 0,
 		"How long every thread on a worktree must stay settled before its dev server stops")
+	t3WatchOnceCmd.Flags().DurationVar(&t3WatchDevIdle, "dev-idle-timeout", t3watch.DefaultDevIdleTimeout,
+		"Stop an unsettled worktree's dev server after this much idle time (0 disables)")
 	t3WatchOnceCmd.Flags().BoolVar(&t3WatchDryRun, "dry-run", false, "Report what would change without changing it")
 
 	t3WatchCmd.AddCommand(t3WatchOnceCmd)

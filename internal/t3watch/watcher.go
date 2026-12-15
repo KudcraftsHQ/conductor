@@ -20,9 +20,10 @@ import (
 
 // Defaults for the watcher loop.
 const (
-	// DefaultInterval is how often T3 is polled. Against a V2 server a shell
-	// subscription triggers passes sooner; polling stays as the floor.
-	DefaultInterval = 5 * time.Second
+	// DefaultInterval is how often T3 is polled as a safety floor. Against a V2
+	// server a live subscribeShell stream triggers passes on changes; polling at
+	// 60s avoids hammering T3's SQLite projection when idle.
+	DefaultInterval = 60 * time.Second
 	// DefaultDebounce is how long a worktree sits with no live thread before
 	// its resources are released.
 	DefaultDebounce = 10 * time.Minute
@@ -77,7 +78,11 @@ type Watcher struct {
 
 	// shell is the V2 shell subscription, when there is one. It only shortens
 	// the time to react; polling continues underneath it regardless.
-	shell *t3.ShellWatch
+	shell          *t3.ShellWatch
+	shellStartedAt time.Time
+	shellBackoff   time.Duration
+	nextShellDial  time.Time
+	lastTick       time.Time
 }
 
 // New builds a watcher over the given store.
@@ -104,6 +109,9 @@ func (w *Watcher) SetDebounce(d time.Duration) { w.decider.Debounce = d }
 
 // SetSettleDebounce overrides how long a settled worktree keeps its dev server.
 func (w *Watcher) SetSettleDebounce(d time.Duration) { w.decider.SettleDebounce = d }
+
+// SetDevIdleTimeout overrides how long an idle worktree keeps its dev server.
+func (w *Watcher) SetDevIdleTimeout(d time.Duration) { w.decider.DevIdleTimeout = d }
 
 // SetMaxTeardowns overrides the batch-deletion cap.
 func (w *Watcher) SetMaxTeardowns(n int) { w.decider.MaxTeardowns = n }
@@ -186,10 +194,17 @@ func (w *Watcher) loop(ctx context.Context) {
 			return
 		case <-ended:
 			w.logf("shell subscription ended (%v); polling until it reconnects", w.shell.Err())
+			w.recordShellDisconnect()
 			w.closeShellWatch()
 		case <-changed:
 			if kick == nil {
-				kick = time.After(shellKickDelay)
+				delay := shellKickDelay
+				if since := time.Since(w.lastTick); since < shellKickMinGap {
+					if wait := shellKickMinGap - since; wait > delay {
+						delay = wait
+					}
+				}
+				kick = time.After(delay)
 			}
 		case <-kick:
 			kick = nil
@@ -201,11 +216,19 @@ func (w *Watcher) loop(ctx context.Context) {
 	}
 }
 
-// shellKickDelay batches the burst of stream items one user action produces
-// (an archive is a removal on one stream and an update on the other).
-const shellKickDelay = 500 * time.Millisecond
+// shellKickDelay batches the burst of stream items one user action produces,
+// and shellKickMinGap bounds how often continuous agent streaming can trigger
+// a full T3 snapshot.
+const (
+	shellKickDelay    = 2 * time.Second
+	shellKickMinGap   = 15 * time.Second
+	shellBackoffInit  = 15 * time.Second
+	shellBackoffMax   = 5 * time.Minute
+	shellStableWindow = 30 * time.Second
+)
 
 func (w *Watcher) runTick(ctx context.Context) {
+	w.lastTick = time.Now()
 	if err := w.Tick(ctx); err != nil {
 		w.mu.Lock()
 		w.lastErr = err
@@ -213,6 +236,25 @@ func (w *Watcher) runTick(ctx context.Context) {
 		w.logf("tick failed: %v", err)
 		w.recover(err)
 	}
+}
+
+// recordShellDisconnect backs off reconnects when the subscription drops
+// quickly (e.g. an unsupported RPC), and resets backoff after a healthy run.
+func (w *Watcher) recordShellDisconnect() {
+	if !w.shellStartedAt.IsZero() && time.Since(w.shellStartedAt) >= shellStableWindow {
+		w.shellBackoff = 0
+		w.nextShellDial = time.Time{}
+		return
+	}
+	if w.shellBackoff == 0 {
+		w.shellBackoff = shellBackoffInit
+	} else {
+		w.shellBackoff *= 2
+		if w.shellBackoff > shellBackoffMax {
+			w.shellBackoff = shellBackoffMax
+		}
+	}
+	w.nextShellDial = time.Now().Add(w.shellBackoff)
 }
 
 // recover reacts to a failed pass by re-reading where T3 is.
@@ -235,13 +277,18 @@ func (w *Watcher) ensureShellWatch(ctx context.Context) {
 	if w.shell != nil {
 		return
 	}
+	if !w.nextShellDial.IsZero() && time.Now().Before(w.nextShellDial) {
+		return
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	watch, err := w.client.WatchShell(dialCtx)
 	if err != nil {
+		w.recordShellDisconnect()
 		return // V1, or unreachable: polling covers both.
 	}
 	w.shell = watch
+	w.shellStartedAt = time.Now()
 }
 
 func (w *Watcher) closeShellWatch() {
@@ -307,7 +354,7 @@ func (w *Watcher) Tick(ctx context.Context) error {
 	for _, decision := range decisions {
 		w.apply(cfg, decision)
 	}
-	w.syncDevServers(decisions)
+	w.syncDevServers(cfg, snapshot, decisions)
 	return nil
 }
 
@@ -318,7 +365,7 @@ func (w *Watcher) Tick(ctx context.Context) error {
 // one an agent started by hand. A server on a worktree's port while its window
 // is not serving is a stray: it is killed whatever the verdict, and a worktree
 // that should be running then gets its supervised server in its place.
-func (w *Watcher) syncDevServers(decisions []Decision) {
+func (w *Watcher) syncDevServers(cfg *config.Config, snapshot *t3.ShellSnapshot, decisions []Decision) {
 	if w.devApplied == nil {
 		w.devApplied = make(map[string]DevWant)
 	}
@@ -340,6 +387,7 @@ func (w *Watcher) syncDevServers(decisions []Decision) {
 	}
 	if sweep {
 		w.lastSweep = now
+		w.reapDanglingDevWindows(cfg, snapshot)
 	}
 	if len(due) == 0 {
 		return

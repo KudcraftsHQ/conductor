@@ -655,6 +655,46 @@ func StartAgentPane(windowName, workDir string, argv []string, paneTitle string)
 	return paneID, nil
 }
 
+// WindowInfo describes one tmux window in the conductor session.
+type WindowInfo struct {
+	ID       string
+	Name     string
+	PanePID  int
+	PanePath string
+}
+
+// ListWindows returns metadata for every window in the conductor session.
+func ListWindows() []WindowInfo {
+	out, err := exec.Command("tmux", "list-windows", "-t", SessionName,
+		"-F", "#{window_id}\t#{window_name}\t#{pane_pid}\t#{pane_current_path}").Output()
+	if err != nil {
+		return nil
+	}
+	var windows []WindowInfo
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 4)
+		if len(parts) < 4 {
+			continue
+		}
+		pid, _ := strconv.Atoi(parts[2])
+		windows = append(windows, WindowInfo{
+			ID:       parts[0],
+			Name:     parts[1],
+			PanePID:  pid,
+			PanePath: parts[3],
+		})
+	}
+	return windows
+}
+
+// KillWindowByID kills a tmux window by its tmux window id (e.g. "@155").
+func KillWindowByID(id string) error {
+	return exec.Command("tmux", "kill-window", "-t", id).Run()
+}
+
 // ListWindowNames returns the names of all windows in the conductor session.
 func ListWindowNames() []string {
 	out, err := exec.Command("tmux", "list-windows", "-t", SessionName, "-F", "#{window_name}").Output()
