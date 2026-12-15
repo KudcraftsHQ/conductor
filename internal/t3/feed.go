@@ -16,14 +16,12 @@ var ErrShellWatchUnsupported = errors.New("T3 shell subscription needs orchestra
 
 // ShellWatch is a live V2 shell subscription used as a change signal.
 //
-// It subscribes to both orchestration.subscribeShell and
-// orchestration.subscribeArchivedShell, and fires Changed whenever either
-// stream delivers anything. It deliberately does *not* rebuild the thread list
-// from the stream: a thread moving between the active and archived streams
-// arrives as a removal on one and an update on the other, and between the two
-// it is in neither — which to the watcher is a deletion, and a deletion tears
-// the worktree down on the spot. So a change only prompts a fresh
-// Client.Snapshot, whose three-read union cannot lose a moving thread.
+// It subscribes to orchestration.subscribeShell and fires Changed whenever the
+// stream delivers an update. T3 V2 projects both active and archived thread
+// events through subscribeShell (there is no separate subscribeArchivedShell
+// RPC). It deliberately does *not* rebuild the thread list from the stream: a
+// change only prompts a fresh Client.Snapshot, whose three-read union cannot
+// lose a moving thread.
 type ShellWatch struct {
 	conn    *Conn
 	cancel  context.CancelFunc
@@ -58,15 +56,13 @@ func (c *Client) WatchShell(ctx context.Context) (*ShellWatch, error) {
 	}
 
 	ids := map[int]bool{}
-	for _, method := range []string{MethodV2SubscribeShell, MethodV2SubscribeArchivedShell} {
-		id, err := conn.send(ctx, method, map[string]any{})
-		if err != nil {
-			cancel()
-			_ = conn.Close()
-			return nil, err
-		}
-		ids[id] = true
+	id, err := conn.send(ctx, MethodV2SubscribeShell, map[string]any{})
+	if err != nil {
+		cancel()
+		_ = conn.Close()
+		return nil, err
 	}
+	ids[id] = true
 
 	go w.run(watchCtx, ids)
 	return w, nil

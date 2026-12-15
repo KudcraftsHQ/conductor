@@ -294,7 +294,9 @@ func (c *Client) fullSnapshotV2(ctx context.Context) (*ShellSnapshot, error) {
 }
 
 // v2SnapshotAttempts bounds how often fullSnapshotV2 re-reads a moving server.
-const v2SnapshotAttempts = 4
+// Keeping this at 2 avoids amplifying DB/CPU load on busy servers while still
+// retrying a single archive/unarchive race.
+const v2SnapshotAttempts = 2
 
 // mergeV2Snapshots implements the three-read union described on
 // fullSnapshotV2. Order of the result: active threads, then archived, each in

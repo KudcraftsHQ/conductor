@@ -175,6 +175,11 @@ type Decider struct {
 	// the dev server stops. Settling and unsettling in quick succession should
 	// not cost a rebuild.
 	SettleDebounce time.Duration
+	// DevIdleTimeout stops a worktree's dev server once all of its live
+	// unsettled threads (or an unhosted worktree's commits) have been idle
+	// this long, with no active running session. Reversible: any new thread
+	// activity or `conductor t3 dev restart` starts it again. Zero disables.
+	DevIdleTimeout time.Duration
 	// TeardownConfirm is how long a worktree must stay threadless before it is
 	// torn down. A teardown is the one irreversible action, so a single
 	// snapshot is never enough evidence: the worktree has to be seen with no
@@ -194,12 +199,18 @@ type Decider struct {
 // change.
 const DefaultTeardownConfirm = 12 * time.Second
 
+// DefaultDevIdleTimeout is how long an unsettled worktree may sit completely
+// idle (no running session, no thread updates, no commits or manual restarts)
+// before its dev server is stopped to free RAM/swap.
+const DefaultDevIdleTimeout = 4 * time.Hour
+
 // NewDecider returns a Decider with the given debounce and teardown cap.
 func NewDecider(debounce time.Duration, maxTeardowns int) *Decider {
 	return &Decider{
 		Debounce:        debounce,
 		MaxTeardowns:    maxTeardowns,
 		SettleDebounce:  DefaultSettleDebounce,
+		DevIdleTimeout:  DefaultDevIdleTimeout,
 		TeardownConfirm: DefaultTeardownConfirm,
 		Now:             time.Now,
 		zeroLiveSince:   make(map[string]time.Time),
@@ -242,18 +253,28 @@ func (d *Decider) Decide(worktrees []Worktree, snapshot *t3.ShellSnapshot) []Dec
 		}
 		if len(worktree.KnownThreads) == 0 {
 			// Not T3-hosted. Invisible to this watcher, by design — except
-			// that a finished PR's dev server is stopped. That is reversible,
-			// so it needs no thread to justify it, and it is the only thing a
-			// worktree like this can ever get from here.
-			if hold := worktree.PRHold(); hold != "" && !worktree.Hibernated && !worktree.Missing && !worktree.Provisioning {
-				decisions = append(decisions, Decision{
-					Worktree:  worktree,
-					Action:    ActionNone,
-					Dev:       DevStop,
-					DevReason: hold,
-					PRHold:    hold,
-					Unhosted:  true,
-				})
+			// that a finished PR's or long-idle worktree's dev server is
+			// stopped. That is reversible, so it needs no thread to justify it,
+			// and it is the only thing a worktree like this can ever get here.
+			if !worktree.Hibernated && !worktree.Missing && !worktree.Provisioning {
+				if hold := worktree.PRHold(); hold != "" {
+					decisions = append(decisions, Decision{
+						Worktree:  worktree,
+						Action:    ActionNone,
+						Dev:       DevStop,
+						DevReason: hold,
+						PRHold:    hold,
+						Unhosted:  true,
+					})
+				} else if reason, ok := d.unhostedIdleReason(worktree, now); ok {
+					decisions = append(decisions, Decision{
+						Worktree:  worktree,
+						Action:    ActionNone,
+						Dev:       DevStop,
+						DevReason: reason,
+						Unhosted:  true,
+					})
+				}
 			}
 			continue
 		}
@@ -343,6 +364,11 @@ func (d *Decider) Decide(worktrees []Worktree, snapshot *t3.ShellSnapshot) []Dec
 				decision.Dev, decision.DevReason = DevStop, decision.PRHold
 				break
 			}
+			if reason, ok := d.liveIdleReason(snapshot, key, worktree, unsettled[key], now); ok {
+				delete(d.settledSince, key)
+				decision.Dev, decision.DevReason = DevStop, reason
+				break
+			}
 			decision.Dev = d.devWant(key, unsettled[key], now)
 			switch decision.Dev {
 			case DevStop:
@@ -403,6 +429,66 @@ func (d *Decider) devWant(key string, unsettled int, now time.Time) DevWant {
 		return DevStop
 	}
 	return DevKeep
+}
+
+// liveIdleReason reports whether an unsettled worktree has been completely idle
+// for at least DevIdleTimeout (no active session, no thread updates, commits,
+// or manual dev restarts). Missing UpdatedAt timestamps are treated as active
+// so V1 servers and synthetic test fixtures never stop unexpectedly.
+func (d *Decider) liveIdleReason(snapshot *t3.ShellSnapshot, key string, wt Worktree, unsettled int, now time.Time) (string, bool) {
+	if d.DevIdleTimeout <= 0 || unsettled == 0 || snapshot == nil {
+		return "", false
+	}
+	var latest time.Time
+	for _, thread := range snapshot.Threads {
+		if thread.Worktree() == "" || thread.Archived() || thread.Settled() {
+			continue
+		}
+		if normalize(thread.Worktree()) != key {
+			continue
+		}
+		if thread.Session != nil && (thread.Session.Status == "running" || thread.Session.Status == "starting") {
+			return "", false
+		}
+		at, err := time.Parse(time.RFC3339Nano, thread.UpdatedAt)
+		if err != nil {
+			return "", false
+		}
+		if at.After(latest) {
+			latest = at
+		}
+	}
+	if latest.IsZero() {
+		return "", false
+	}
+	if wt.LastCommit.After(latest) {
+		latest = wt.LastCommit
+	}
+	if wt.DevRestartedAt.After(latest) {
+		latest = wt.DevRestartedAt
+	}
+	idle := now.Sub(latest)
+	if idle < d.DevIdleTimeout {
+		return "", false
+	}
+	return fmt.Sprintf("idle for %s (no thread activity)", idle.Truncate(time.Minute)), true
+}
+
+// unhostedIdleReason reports whether a non-T3-hosted worktree has had no commit
+// or manual dev restart within DevIdleTimeout.
+func (d *Decider) unhostedIdleReason(wt Worktree, now time.Time) (string, bool) {
+	if d.DevIdleTimeout <= 0 || wt.LastCommit.IsZero() {
+		return "", false
+	}
+	latest := wt.LastCommit
+	if wt.DevRestartedAt.After(latest) {
+		latest = wt.DevRestartedAt
+	}
+	idle := now.Sub(latest)
+	if idle < d.DevIdleTimeout {
+		return "", false
+	}
+	return fmt.Sprintf("idle for %s (unhosted worktree)", idle.Truncate(time.Minute)), true
 }
 
 // countUnsettled counts, per worktree path, the live threads still in progress.

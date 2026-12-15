@@ -718,7 +718,7 @@ func TestWatchShellAcksAndSignals(t *testing.T) {
 		methods = append(methods, call.Method)
 	}
 	assert.Contains(t, methods, MethodV2SubscribeShell)
-	assert.Contains(t, methods, MethodV2SubscribeArchivedShell)
+	assert.NotContains(t, methods, MethodV2SubscribeArchivedShell)
 }
 
 // --- rediscovery and launch intent ---
