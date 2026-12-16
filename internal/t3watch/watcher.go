@@ -568,6 +568,7 @@ func collect(cfg *config.Config) []Worktree {
 	if cfg == nil {
 		return nil
 	}
+	canvas := loadCanvasTargets()
 	var out []Worktree
 	for projectName, project := range cfg.Projects {
 		if project == nil {
@@ -586,17 +587,18 @@ func collect(cfg *config.Config) []Worktree {
 				}
 			}
 			out = append(out, Worktree{
-				Project:      projectName,
-				Name:         name,
-				Branch:       worktree.Branch,
-				Path:         worktree.Path,
-				Hibernated:   worktree.Hibernated,
-				Archived:     worktree.Archived,
-				IsRoot:       worktree.IsRoot,
-				Provisioning: worktree.SetupStatus.InProgress() && !worktree.SetupStalled(ready.StaleAfter),
-				Missing:      worktree.Path != "" && !isDir(worktree.Path),
-				KnownThreads: threads,
-				Ports:        worktree.Ports,
+				Project:         projectName,
+				Name:            name,
+				Branch:          worktree.Branch,
+				Path:            worktree.Path,
+				Hibernated:      worktree.Hibernated,
+				Archived:        worktree.Archived,
+				IsRoot:          worktree.IsRoot,
+				Provisioning:    worktree.SetupStatus.InProgress() && !worktree.SetupStalled(ready.StaleAfter),
+				Missing:         worktree.Path != "" && !isDir(worktree.Path),
+				KnownThreads:    threads,
+				Ports:           worktree.Ports,
+				CanvasKeepAlive: canvas.matches(projectName, name, worktree.Ports),
 			})
 		}
 	}
