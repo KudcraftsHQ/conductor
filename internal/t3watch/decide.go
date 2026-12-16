@@ -111,6 +111,11 @@ type Worktree struct {
 	// `conductor t3 dev restart` clears it. Prevents the watcher from
 	// restarting dev servers on bot/monitoring worktrees that don't need one.
 	DevManuallyStopped bool
+	// CanvasKeepAlive is true when the worktree is registered as an active
+	// kudcanvas target (~/.config/kud-canvas/targets.json). Protected targets
+	// are exempt from idle and settle auto-stops while respecting manual stop
+	// and finished-PR holds.
+	CanvasKeepAlive bool
 }
 
 // PRHold says why the worktree's dev server is held stopped, as "PR #12
@@ -278,14 +283,16 @@ func (d *Decider) Decide(worktrees []Worktree, snapshot *t3.ShellSnapshot) []Dec
 						PRHold:    hold,
 						Unhosted:  true,
 					})
-				} else if reason, ok := d.unhostedIdleReason(worktree, now); ok {
-					decisions = append(decisions, Decision{
-						Worktree:  worktree,
-						Action:    ActionNone,
-						Dev:       DevStop,
-						DevReason: reason,
-						Unhosted:  true,
-					})
+				} else if !worktree.CanvasKeepAlive {
+					if reason, ok := d.unhostedIdleReason(worktree, now); ok {
+						decisions = append(decisions, Decision{
+							Worktree:  worktree,
+							Action:    ActionNone,
+							Dev:       DevStop,
+							DevReason: reason,
+							Unhosted:  true,
+						})
+					}
 				}
 			}
 			continue
@@ -381,6 +388,12 @@ func (d *Decider) Decide(worktrees []Worktree, snapshot *t3.ShellSnapshot) []Dec
 				// until `conductor t3 dev restart` clears the marker.
 				delete(d.settledSince, key)
 				decision.Dev, decision.DevReason = DevStop, "dev server was manually stopped"
+				break
+			}
+			if worktree.CanvasKeepAlive {
+				// Registered kudcanvas target: exempt from idle/settle auto-stop.
+				delete(d.settledSince, key)
+				decision.Dev, decision.DevReason = DevRun, "registered kudcanvas target"
 				break
 			}
 			if reason, ok := d.liveIdleReason(snapshot, key, worktree, unsettled[key], now); ok {
