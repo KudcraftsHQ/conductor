@@ -7,7 +7,7 @@ BINARY_NAME=conductor
 BUILD_DIR=build
 
 # Version (can be overridden)
-VERSION ?= 1.12.15.2
+VERSION ?= 1.12.16.0
 
 # Build flags
 LDFLAGS=-ldflags "-X main.version=$(VERSION)"
