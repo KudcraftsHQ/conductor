@@ -132,6 +132,82 @@ func appendUnique(pids []int, pid int) []int {
 	return append(pids, pid)
 }
 
+// protectedComms are host/infrastructure daemons that conductor must never
+// treat as an unsupervised worktree dev server, even if a worktree's port
+// allocation collides with them.
+var protectedComms = map[string]bool{
+	"t3":           true,
+	"conductor":    true,
+	"systemd":      true,
+	"postgres":     true,
+	"redis-server": true,
+	"cloudflared":  true,
+	"tailscaled":   true,
+	"sshd":         true,
+	"caddy":        true,
+	"nginx":        true,
+}
+
+// FilterForWorktree keeps only listener pids that actually belong to the
+// worktree at dir. A port allocation can collide with an unrelated daemon
+// (for example T3 Code on :3773 or another user's service); verifying process
+// ownership prevents conductor from signalling host services.
+func FilterForWorktree(pids []int, dir string) []int {
+	if len(pids) == 0 {
+		return nil
+	}
+	self := os.Getpid()
+	hasProc := hasProcFS()
+	cleanDir := ""
+	if dir != "" {
+		cleanDir = filepath.Clean(dir)
+	}
+	seen := make(map[int]bool, len(pids))
+	var out []int
+	for _, pid := range pids {
+		if pid <= 1 || pid == self || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		if comm := procComm(pid); comm != "" && protectedComms[comm] {
+			continue
+		}
+		if hasProc {
+			if underTmux(pid) {
+				continue
+			}
+			if cleanDir != "" && !pidBelongsToDir(pid, cleanDir) {
+				continue
+			}
+		}
+		out = append(out, pid)
+	}
+	return out
+}
+
+func hasProcFS() bool {
+	_, err := os.Stat("/proc/self")
+	return err == nil
+}
+
+func pidBelongsToDir(pid int, cleanDir string) bool {
+	if cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); err == nil {
+		cwd = strings.TrimSuffix(cwd, " (deleted)")
+		if within(cwd, cleanDir) {
+			return true
+		}
+	}
+	if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && len(raw) > 0 {
+		sep := string(filepath.Separator)
+		for _, arg := range strings.Split(string(raw), "\x00") {
+			if arg == cleanDir || strings.HasPrefix(arg, cleanDir+sep) || strings.Contains(arg, cleanDir+sep) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Rooted returns the listeners running from inside dir that look like a dev
 // server — bun or node — and are not under a tmux server, which is where
 // conductor's own supervised servers live.
@@ -152,6 +228,7 @@ func Rooted(dir string, listeners map[int][]int) []int {
 			}
 			seen[pid] = true
 			cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+			cwd = strings.TrimSuffix(cwd, " (deleted)")
 			if err != nil || !within(cwd, dir) {
 				continue
 			}

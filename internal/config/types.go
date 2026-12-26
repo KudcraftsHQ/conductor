@@ -20,6 +20,7 @@ type Defaults struct {
 	PortsPerWorktree int            `json:"portsPerWorktree"`
 	PortRangeStart   int            `json:"portRangeStart"`
 	PortRangeEnd     int            `json:"portRangeEnd"`
+	ReservedPorts    []int          `json:"reservedPorts,omitempty"`
 	OpenWith         string         `json:"openWith"`
 	IDECommand       string         `json:"ideCommand"`
 	Tunnel           TunnelDefaults `json:"tunnel,omitempty"`

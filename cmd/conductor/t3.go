@@ -354,7 +354,7 @@ By default this only reports.
 			if tmux.WindowExists(a.Project, a.Branch) && !tmux.DevServerStopped(a.Project, a.Branch) {
 				continue // Its own supervised server is up; the port is meant to answer.
 			}
-			if pids := stray.Listeners(port); len(pids) > 0 {
+			if pids := stray.FilterForWorktree(stray.Listeners(port), a.WorktreePath); len(pids) > 0 {
 				strays = append(strays, strayServer{Assessment: a, Port: port, PIDs: pids})
 			}
 		}
