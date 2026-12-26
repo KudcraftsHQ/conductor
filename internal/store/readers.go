@@ -407,6 +407,9 @@ func (s *Store) GetConfigSnapshot() *config.Config {
 	defer s.mu.RUnlock()
 
 	cfg := *s.config
+	if s.config.Defaults.ReservedPorts != nil {
+		cfg.Defaults.ReservedPorts = append([]int(nil), s.config.Defaults.ReservedPorts...)
+	}
 	if s.config.Defaults.ClickUp != nil {
 		clickUp := *s.config.Defaults.ClickUp
 		cfg.Defaults.ClickUp = &clickUp

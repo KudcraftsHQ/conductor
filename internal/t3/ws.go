@@ -110,8 +110,8 @@ func (c *Client) dial(ctx context.Context, protocol int) (*Conn, error) {
 		c.ResetProtocol()
 		return nil, fmt.Errorf("failed to open T3 websocket: %w", err)
 	}
-	// Terminal history can be large; the default 32KiB read limit truncates it.
-	ws.SetReadLimit(32 << 20)
+	// Terminal history and V2 shell snapshots can exceed 32MiB; the default 32KiB read limit truncates them.
+	ws.SetReadLimit(256 << 20)
 
 	return &Conn{ws: ws, nextID: 1, Protocol: protocol}, nil
 }

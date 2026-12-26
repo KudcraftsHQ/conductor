@@ -409,10 +409,11 @@ func (w *Watcher) syncDevServer(decision Decision, listeners map[int][]int) bool
 		!tmux.DevServerStopped(worktree.Project, worktree.Branch)
 
 	if !serving {
-		var pids []int
+		var raw []int
 		for _, port := range worktree.Ports {
-			pids = append(pids, listeners[port]...)
+			raw = append(raw, listeners[port]...)
 		}
+		pids := stray.FilterForWorktree(raw, worktree.Path)
 		if decision.Dev == DevStop && len(pids) == 0 {
 			// An agent's `bun run dev` takes the project's default port, not
 			// the worktree's. Once the work is settled, anything serving from

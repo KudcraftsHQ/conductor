@@ -6,6 +6,30 @@ import (
 	"strconv"
 )
 
+// defaultReservedPorts are host service ports inside the default allocation
+// range (3100-3999) that conductor must never hand out to worktrees.
+var defaultReservedPorts = []int{
+	3773, // T3 Code server
+}
+
+// isPortBound reports whether a TCP listener already holds port on this host.
+// Overridable in tests.
+var isPortBound = defaultIsPortBound
+
+func (c *Config) isPortReserved(port int) bool {
+	for _, p := range defaultReservedPorts {
+		if p == port {
+			return true
+		}
+	}
+	for _, p := range c.Defaults.ReservedPorts {
+		if p == port {
+			return true
+		}
+	}
+	return false
+}
+
 // AllocatePorts finds and allocates N consecutive free ports
 func (c *Config) AllocatePorts(project, worktree string, count int) ([]int, error) {
 	if count <= 0 {
@@ -83,7 +107,7 @@ func (c *Config) GetWorktreePorts(project, worktree string) []int {
 // IsPortAvailable checks if a specific port is free
 func (c *Config) IsPortAvailable(port int) bool {
 	_, exists := c.PortAllocations[strconv.Itoa(port)]
-	return !exists && port >= c.Defaults.PortRangeStart && port <= c.Defaults.PortRangeEnd
+	return !exists && !c.isPortReserved(port) && port >= c.Defaults.PortRangeStart && port <= c.Defaults.PortRangeEnd
 }
 
 // TotalUsedPorts returns the count of allocated ports
@@ -113,14 +137,16 @@ func (c *Config) findConsecutivePorts(usedPorts []int, count int) []int {
 		usedSet[p] = true
 	}
 
-	// Scan for consecutive free ports
+	// Scan for consecutive free ports, skipping reserved ports and ports
+	// already bound by live host processes (e.g. T3 Code on 3773/3774).
 	for port := start; port <= end-count+1; port++ {
 		found := true
 		for i := 0; i < count; i++ {
-			if usedSet[port+i] {
+			candidate := port + i
+			if usedSet[candidate] || c.isPortReserved(candidate) || isPortBound(candidate) {
 				found = false
-				// Skip to after the used port
-				port = port + i
+				// Skip to after the unavailable port
+				port = candidate
 				break
 			}
 		}
