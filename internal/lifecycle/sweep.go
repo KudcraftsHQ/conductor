@@ -22,7 +22,9 @@ type SweepOptions struct {
 }
 
 // Sweep runs PlanPass, executes each plan's Action (Slim, NeedsYouSnapshot,
-// Retire), records outcomes on the inventory, and notifies. Paused → returns
+// Retire), then releases orphans (registered worktrees whose directory is gone
+// but whose remote database or ports are not), records outcomes on the
+// inventory, and notifies. Paused → returns
 // ErrPaused before acting. Every item is independent: a failure, a skip or a
 // panic on one never stops the pass.
 //
@@ -39,6 +41,7 @@ func Sweep(ctx context.Context, env *Env, o SweepOptions) (*SweepSummary, error)
 	}
 	defer release()
 
+	o.Pass.RemoteDBs = true
 	pass, err := PlanPass(ctx, env, o.Pass)
 	if err != nil {
 		return nil, err
@@ -88,16 +91,14 @@ items:
 				sum.Failed = append(sum.Failed, line)
 			}
 			// A slim can remove some dirs and fail on others.
-			if r, ok := res.(*SlimResult); ok && r != nil && len(r.Removed) > 0 {
-				sum.Slimmed = append(sum.Slimmed, f.Path)
-				sum.FreedBytes += r.FreedBytes
+			if r, ok := res.(*SlimResult); ok && r != nil && (len(r.Removed) > 0 || r.Database != "") {
+				sum.addSlim(f.Path, r)
 			}
 			continue
 		}
 		switch r := res.(type) {
 		case *SlimResult:
-			sum.Slimmed = append(sum.Slimmed, f.Path)
-			sum.FreedBytes += r.FreedBytes
+			sum.addSlim(f.Path, r)
 			sum.Lines = append(sum.Lines, fmt.Sprintf("slimmed  %s: %s", f.Path, slimSummary(r)))
 		case *SnapshotResult:
 			ny := NeedsYou{Path: f.Path, Branch: f.Branch, Work: GitSummary(f), RetireAt: plan.RetireAt.Format("2006-01-02"), Ref: r.Ref}
@@ -109,6 +110,9 @@ items:
 			sum.FreedBytes += r.FreedBytes
 			sum.Lines = append(sum.Lines, fmt.Sprintf("retired  %s: record %s, %s (%s)", f.Path, r.ID, r.GraveyardRef, humanBytes(r.FreedBytes)))
 		}
+	}
+	if OnlyAllows(o.Only, ActionReleaseOrphan) && ctx.Err() == nil {
+		sweepOrphans(ctx, env, sum, o)
 	}
 	if freeBefore >= 0 {
 		if after := freeBytes(env.Home); after >= 0 {
@@ -162,7 +166,8 @@ func runItem(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o E
 }
 
 // OnlyAllows reports whether --only admits an action. "retire" includes the
-// needs-you snapshot, which is the first step towards retiring.
+// needs-you snapshot, which is the first step towards retiring. Orphans are
+// released only by a full sweep.
 func OnlyAllows(only string, a Action) bool {
 	switch only {
 	case "slim":

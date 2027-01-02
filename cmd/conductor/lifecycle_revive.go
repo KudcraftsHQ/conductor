@@ -182,6 +182,13 @@ func runWtHydrate(cmd *cobra.Command, args []string) error {
 		Exec:   lifecycle.ExecOptions{DryRun: wtHydrateDryRun},
 		Output: os.Stderr,
 	})
+	if res != nil && res.Database != "" {
+		verb := "Cloned"
+		if wtHydrateDryRun {
+			verb = "Would clone"
+		}
+		fmt.Printf("%s database %s for %s\n", verb, res.Database, tildePath(res.Path))
+	}
 	if err != nil {
 		return fmt.Errorf("wt hydrate: %w", err)
 	}
@@ -190,6 +197,7 @@ func runWtHydrate(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Installed dependencies in %s (%s)\n", tildePath(res.Path), res.Command)
 	case wtHydrateDryRun && res.Command != "":
 		fmt.Printf("Would run %s in %s\n", res.Command, tildePath(res.Path))
+	case res.Database != "":
 	default:
 		fmt.Printf("Nothing to do in %s: %s\n", tildePath(res.Path), res.Skipped)
 	}

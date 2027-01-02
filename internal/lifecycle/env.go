@@ -31,6 +31,10 @@ type Env struct {
 	// PauseFile stops every action while it exists: ~/.conductor/lifecycle.paused.
 	PauseFile string
 	Now       func() time.Time
+
+	// remoteDBs is what the remote servers held when the pass began; nil when
+	// nobody asked (`wt ls`, the watcher), and then no database is acted on.
+	remoteDBs dbListings
 }
 
 // NewEnv resolves the standard locations and loads conductor.json read-only.

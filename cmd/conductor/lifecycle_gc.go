@@ -32,7 +32,10 @@ var wtGCCmd = &cobra.Command{
 	Short: "Run one worktree-lifecycle sweep (slim, needs-you, retire)",
 	Long: `Plans one sweep over every worktree (or the given paths) and executes it:
 slim idle worktrees, snapshot and flag ones with unsaved work, retire ones
-whose PR is merged or closed. --dry-run prints the plan and changes nothing.
+whose PR is merged or closed. Slimming an idle worktree also drops its remote
+dev_* database, which is cloned again when the worktree wakes. A full sweep
+then releases orphans: registered worktrees whose directory is gone but whose
+remote database or ports are not. --dry-run prints the plan and changes nothing.
 
 --force overrides the timing thresholds, never the safety rules: nothing
 with a working or pinned thread, a process inside, or an open PR is touched.`,
@@ -69,6 +72,8 @@ func runWtGC(cmd *cobra.Command, args []string) error {
 		Gather: lifecycle.GatherOptions{Sizes: wtGCSize, NoPRCache: wtGCFresh},
 		Force:  wtGCForce,
 		Paths:  args,
+
+		RemoteDBs: true,
 	})
 	if err != nil {
 		return err
@@ -97,7 +102,7 @@ func runWtSweep(ctx context.Context, env *lifecycle.Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(args) > 0 && len(sum.Pass.Facts) == 0 {
+	if len(args) > 0 && len(sum.Pass.Facts) == 0 && len(sum.Pass.Orphans) == 0 {
 		return fmt.Errorf("no discovered worktree matches %s", strings.Join(args, " "))
 	}
 	if wtGCJSON {
@@ -114,8 +119,8 @@ func runWtSweep(ctx context.Context, env *lifecycle.Env, args []string) error {
 	for _, l := range append(append([]string{}, sum.Failed...), sum.FailedAgain...) {
 		fmt.Println("FAILED   " + tildeAll(l))
 	}
-	fmt.Printf("\nSlimmed %d · needs-you %d · retired %d · failed %d · skipped %d · freed %s (disk %s)\n",
-		len(sum.Slimmed), len(sum.NeedsYou), len(sum.Retired), len(sum.Failed)+len(sum.FailedAgain), len(sum.Skipped),
+	fmt.Printf("\nSlimmed %d · needs-you %d · retired %d · orphans %d · dev DBs dropped %d · failed %d · skipped %d · freed %s (disk %s)\n",
+		len(sum.Slimmed), len(sum.NeedsYou), len(sum.Retired), len(sum.Orphans), sum.DatabasesDropped, len(sum.Failed)+len(sum.FailedAgain), len(sum.Skipped),
 		bytesCell(sum.FreedBytes), bytesCell(max(sum.DiskFreed, 0)))
 	switch {
 	case sum.NotifyErr != "":
@@ -153,10 +158,15 @@ func printGCPlan(pass *lifecycle.Pass, only string, asJSON bool) error {
 			holds = append(holds, it)
 		}
 	}
+	var orphans []lifecycle.Orphan
+	if onlyAllows(only, lifecycle.ActionReleaseOrphan) {
+		orphans = pass.Orphans
+	}
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(map[string]any{"paused": pass.Paused, "counts": pass.Counts(), "actions": acts, "held": holds})
+		return enc.Encode(map[string]any{"paused": pass.Paused, "counts": pass.Counts(), "actions": acts, "held": holds,
+			"orphans": orphans, "remoteErrors": pass.RemoteErrs})
 	}
 	if pass.Paused {
 		fmt.Printf("PAUSED — a real sweep would do nothing. Plan if resumed:\n\n")
@@ -171,6 +181,16 @@ func printGCPlan(pass *lifecycle.Pass, only string, asJSON bool) error {
 		_ = w.Flush()
 		fmt.Println()
 	}
+	if len(orphans) > 0 {
+		fmt.Println("Orphans (registered, directory gone):")
+		for _, o := range orphans {
+			fmt.Println("  " + tildeAll(o.String()))
+		}
+		fmt.Println()
+	}
+	for _, e := range pass.RemoteErrs {
+		fmt.Printf("Not planned — %s\n\n", e)
+	}
 	if len(holds) > 0 {
 		fmt.Println("Held back:")
 		w = tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -181,7 +201,7 @@ func printGCPlan(pass *lifecycle.Pass, only string, asJSON bool) error {
 		fmt.Println()
 	}
 	counts := pass.ActionCounts()
-	fmt.Printf("%s\nWould: slim %d · needs-you snapshot %d · retire %d\n",
-		countsLine(pass, 0), counts[lifecycle.ActionSlim], counts[lifecycle.ActionSnapshot], counts[lifecycle.ActionRetire])
+	fmt.Printf("%s\nWould: slim %d · needs-you snapshot %d · retire %d · release orphans %d\n",
+		countsLine(pass, 0), counts[lifecycle.ActionSlim], counts[lifecycle.ActionSnapshot], counts[lifecycle.ActionRetire], len(orphans))
 	return nil
 }

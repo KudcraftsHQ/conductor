@@ -36,10 +36,18 @@ import (
 // unsettled, slimmed worktrees should not start them all at once).
 const maxLifecycleHooks = 2
 
+// lifecycleRetry is how long a failed database restore waits before it is tried
+// again while the thread stays unsettled. Without it a server that was
+// unreachable for a moment would leave the worktree without its database until
+// the thread settled and woke once more. A failed install is not retried: it
+// fails the same way every time, and the agent can run it.
+const lifecycleRetry = 5 * time.Minute
+
 type lifecycleHooks struct {
 	mu        sync.Mutex
-	busy      map[string]bool // normalized path → hook in flight
-	unsettled map[string]bool // paths with an unsettled thread last pass
+	busy      map[string]bool      // normalized path → hook in flight
+	unsettled map[string]bool      // paths with an unsettled thread last pass
+	retryAt   map[string]time.Time // paths whose database restore failed → when to try again
 	sem       chan struct{}
 	wg        sync.WaitGroup
 }
@@ -57,6 +65,7 @@ func (w *Watcher) runLifecycleHooks(snapshot *t3.ShellSnapshot) {
 	defer h.mu.Unlock()
 	if h.busy == nil {
 		h.busy = make(map[string]bool)
+		h.retryAt = make(map[string]time.Time)
 		h.sem = make(chan struct{}, maxLifecycleHooks)
 	}
 	prev := h.unsettled
@@ -64,8 +73,14 @@ func (w *Watcher) runLifecycleHooks(snapshot *t3.ShellSnapshot) {
 	var fresh []string
 	for path := range now {
 		h.unsettled[path] = true
-		if !prev[path] && !h.busy[path] {
+		retry, failed := h.retryAt[path]
+		if (!prev[path] || (failed && time.Now().After(retry))) && !h.busy[path] {
 			fresh = append(fresh, path)
+		}
+	}
+	for path := range h.retryAt {
+		if now[path] == 0 {
+			delete(h.retryAt, path)
 		}
 	}
 	if len(fresh) == 0 {
@@ -75,7 +90,15 @@ func (w *Watcher) runLifecycleHooks(snapshot *t3.ShellSnapshot) {
 	if err != nil {
 		return
 	}
+	if paused, _ := env.Paused(); paused {
+		// Nothing is restored while paused; look at these again after.
+		for _, path := range fresh {
+			delete(h.unsettled, path)
+		}
+		return
+	}
 	for _, path := range fresh {
+		delete(h.retryAt, path)
 		if !lifecycle.NeedsRestore(env, path) {
 			continue
 		}
@@ -102,12 +125,17 @@ func (w *Watcher) lifecycleHook(env *lifecycle.Env, path string) {
 		DryRun:      w.DryRun,
 		Reprovision: ReviveReprovision(w.store, false),
 	})
-	if err != nil {
-		w.logf("lifecycle: %v", err)
-		return
-	}
 	if line != "" {
 		w.logf("lifecycle: %s", line)
+	}
+	if err != nil {
+		w.logf("lifecycle: %v", err)
+		if lifecycle.NeedsDatabase(env, path) {
+			w.logf("lifecycle: trying the database of %s again in %s", path, lifecycleRetry)
+			h.mu.Lock()
+			h.retryAt[path] = time.Now().Add(lifecycleRetry)
+			h.mu.Unlock()
+		}
 	}
 }
 

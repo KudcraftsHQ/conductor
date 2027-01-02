@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hammashamzah/conductor/internal/config"
 )
 
 // UnsettledOptions control OnThreadUnsettledWith.
@@ -27,7 +29,7 @@ type UnsettledOptions struct {
 // watch`): called when a thread bound to worktreePath unsettles, BEFORE the
 // watcher starts that worktree's dev server. A retired path (record exists,
 // directory gone) → Revive; a slimmed one (lockfile present, node_modules
-// missing) → Hydrate. Must be fast and silent when there is nothing to do,
+// missing, or its remote database dropped) → Hydrate. Must be fast and silent when there is nothing to do,
 // and must not change the watcher's behaviour for worktrees the lifecycle
 // does not know.
 func OnThreadUnsettled(ctx context.Context, env *Env, worktreePath string) error {
@@ -71,19 +73,26 @@ func OnThreadUnsettledWith(ctx context.Context, env *Env, worktreePath string, o
 	h, err := Hydrate(ctx, env, worktreePath, HydrateOptions{
 		Exec: ExecOptions{DryRun: o.DryRun}, Quiet: true, RequireSlimmed: true, Output: o.Output,
 	})
-	if err != nil {
-		if errors.Is(err, ErrPaused) {
-			return "", nil
+	var did []string
+	if h != nil {
+		if h.Database != "" {
+			did = append(did, "cloned database "+h.Database+" again")
 		}
-		return "", fmt.Errorf("hydrate %s: %w", worktreePath, err)
+		if h.Installed || (h.Command != "" && o.DryRun) {
+			did = append(did, "reinstalled dependencies ("+h.Command+")")
+		}
 	}
-	switch {
-	case h.Installed:
-		return fmt.Sprintf("reinstalled dependencies in %s (%s)", h.Path, h.Command), nil
-	case h.Command != "" && o.DryRun:
-		return fmt.Sprintf("would reinstall dependencies in %s (%s)", h.Path, h.Command), nil
+	line := ""
+	if len(did) > 0 {
+		line = strings.Join(did, ", ") + " in " + h.Path
+		if o.DryRun {
+			line = "would have " + line
+		}
 	}
-	return "", nil
+	if err != nil && !errors.Is(err, ErrPaused) {
+		return line, fmt.Errorf("hydrate %s: %w", worktreePath, err)
+	}
+	return line, nil
 }
 
 // NeedsRestore is the watcher's cheap pre-check (stats and small reads, no
@@ -94,12 +103,20 @@ func NeedsRestore(env *Env, path string) bool {
 	return kind != ""
 }
 
+// NeedsDatabase reports a worktree whose dropped remote database has not been
+// cloned again yet.
+func NeedsDatabase(env *Env, path string) bool {
+	inv, err := env.LoadInventory()
+	return err == nil && inv.Get(path).DatabasePending()
+}
+
 // planRestore decides what an unsettling thread's path needs:
 //
 //	"revive"  the directory is gone and an unrevived record names it; or it
 //	          is back (T3 recreates a pruned worktree when a turn is sent)
 //	          while the inventory still says retired
-//	"hydrate" a slimmed worktree whose dependencies are missing
+//	"hydrate" a slimmed worktree whose dependencies are missing, or whose
+//	          remote database was dropped
 //	""        nothing the lifecycle knows about
 func planRestore(env *Env, path string) (string, *Record) {
 	if path == "" {
@@ -129,10 +146,16 @@ func planRestore(env *Env, path string) (string, *Record) {
 			return "revive", rec
 		}
 	}
-	if hasAnyLockfile(top) && en.Slimmed() && depsMissing(top, en) {
+	if en.DatabasePending() || depsToRestore(top, en) {
 		return "hydrate", nil
 	}
 	return "", nil
+}
+
+// depsToRestore reports a worktree the lifecycle slimmed whose dependencies an
+// install can bring back.
+func depsToRestore(top string, en *Entry) bool {
+	return hasAnyLockfile(top) && en.Slimmed() && depsMissing(top, en)
 }
 
 // sessionHookWait is how long the SessionStart hook waits for an install
@@ -159,7 +182,7 @@ func SessionStartHook(ctx context.Context, env *Env, cwd string) (err error) {
 		}
 	}()
 	top, ok := WorktreeTop(cwd)
-	if !ok || !hasAnyLockfile(top) {
+	if !ok {
 		return nil
 	}
 	if paused, _ := env.Paused(); paused {
@@ -170,11 +193,18 @@ func SessionStartHook(ctx context.Context, env *Env, cwd string) (err error) {
 		return nil
 	}
 	en := inv.Get(top)
-	if en == nil || !en.Slimmed() || !depsMissing(top, en) {
+	deps, db := depsToRestore(top, en), en.DatabasePending()
+	what := "dependencies"
+	switch {
+	case deps && db:
+		what = "dependencies and the dev database"
+	case db:
+		what = "the dev database"
+	case !deps:
 		return nil
 	}
-	if hydrateInFlight(top) {
-		fmt.Printf("conductor: dependencies are being reinstalled in %s by another process; `conductor wt hydrate` waits for it.\n", top)
+	if (deps && hydrateInFlight(top)) || (db && config.LockHeld(dbLockName(top))) {
+		fmt.Printf("conductor: %s being restored in %s by another process; `conductor wt hydrate` waits for it.\n", what, top)
 		return nil
 	}
 	exe, err := os.Executable()
@@ -203,13 +233,13 @@ func SessionStartHook(ctx context.Context, env *Env, cwd string) (err error) {
 	select {
 	case werr := <-done:
 		if werr == nil {
-			fmt.Printf("conductor: reinstalled dependencies in %s (it had been slimmed while idle).\n", top)
+			fmt.Printf("conductor: restored %s in %s (it had been slimmed while idle).\n", what, top)
 		} else {
-			fmt.Printf("conductor: reinstalling dependencies in %s failed — see %s, or run `conductor wt hydrate`.\n", top, logPath)
+			fmt.Printf("conductor: restoring %s in %s failed — see %s, or run `conductor wt hydrate`.\n", what, top, logPath)
 		}
 	case <-time.After(sessionHookWait):
-		fmt.Printf("conductor: dependencies in %s are still being reinstalled in the background (it had been slimmed while idle); "+
-			"run `conductor wt hydrate` to wait for them before building. Log: %s\n", top, logPath)
+		fmt.Printf("conductor: still restoring %s in %s in the background (it had been slimmed while idle); "+
+			"run `conductor wt hydrate` to wait for it before building. Log: %s\n", what, top, logPath)
 	case <-ctx.Done():
 	}
 	return nil

@@ -136,7 +136,16 @@ func Retire(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Ex
 
 	// 4. release conductor resources, close windows, re-check processes.
 	if c := fresh.Conductor; c != nil && !c.Archived && !c.Hibernated {
-		if err := releaseConductor(c); err != nil {
+		err := releaseConductor(c)
+		var dropErr *workspace.DatabaseDropError
+		if errors.As(err, &dropErr) {
+			// Released but for the database. The worktree can still go: its
+			// entry is hibernated with the directory gone, which the sweep's
+			// orphan step picks up and retries.
+			_ = env.LogEvent(Event{Action: ActionDropDB, Path: f.Path, Result: "failed", Error: dropErr.Error(), RecordID: id})
+			err = nil
+		}
+		if err != nil {
 			_ = os.RemoveAll(env.RecordDir(id))
 			return fail("release conductor resources", err)
 		}
@@ -171,6 +180,7 @@ func Retire(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Ex
 	recordOutcome(env, f.Path, ActionRetire, "", func(en *Entry) {
 		en.State, en.Reason = StateRetired, rec.Reason
 		en.RecordID, en.RetiredAt = id, rec.RetiredAt
+		en.clearDatabaseMarks() // reviving re-provisions, which clones one
 	})
 	return rec, nil
 }

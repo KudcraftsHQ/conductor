@@ -15,12 +15,18 @@ type SlimResult struct {
 	Removed    []string `json:"removed"`           // relative paths deleted
 	Skipped    []string `json:"skipped,omitempty"` // "path: why" (not ignored, tracked, NeverSlim…)
 	FreedBytes int64    `json:"freedBytes"`
+	// Database is the remote dev database dropped ("" if none).
+	Database string `json:"database,omitempty"`
 }
 
 // Slim deletes the worktree's regenerable dirs (f.SlimTargets), each confirmed
 // gitignored with `git check-ignore` and never tracked, never in NeverSlim or
 // .env*. node_modules only when the lockfile is tracked. Logs, and marks the
 // inventory entry SlimmedAt / SlimmedPaths.
+//
+// An idle worktree's remote dev database goes too, and Hydrate clones it again.
+// That part stands alone: it runs when there is no dir left to delete, and a
+// drop that fails leaves the entry without DatabaseDropped, for the next pass.
 //
 // Unlike Retire, Slim does not close tmux windows: a window still open inside
 // an idle tree is more likely a shell somebody left than a dev server (the
@@ -29,6 +35,16 @@ type SlimResult struct {
 func Slim(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o ExecOptions) (*SlimResult, error) {
 	if paused, _ := env.Paused(); paused {
 		return nil, ErrPaused
+	}
+	// Announced before the last look at the facts; see dbDrop.
+	var drop *dbDrop
+	dbBusy := ""
+	if f.RemoteDB != "" && !o.DryRun {
+		var err error
+		if drop, err = beginDBDrop(env, f.Path); err != nil {
+			dbBusy = f.RemoteDB + ": " + err.Error()
+		}
+		defer drop.end()
 	}
 	fresh, _, why := recheck(ctx, env, f, ActionSlim, s, o.Force)
 	if why != "" {
@@ -47,6 +63,11 @@ func Slim(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Exec
 	}
 
 	res := &SlimResult{}
+	db := dbIdle(fresh, s, env.Now(), o.Force)
+	if db != "" && drop == nil && !o.DryRun {
+		res.Skipped = append(res.Skipped, firstNonEmpty(dbBusy, db+": appeared since the plan"))
+		db = ""
+	}
 	var targets []string
 	for _, rel := range fresh.SlimTargets {
 		if reason := slimRefusal(ctx, fresh, rel, allowed); reason != "" {
@@ -58,12 +79,12 @@ func Slim(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Exec
 	sort.Strings(targets)
 
 	if o.DryRun {
-		res.Removed = targets
+		res.Removed, res.Database = targets, db
 		_ = env.LogEvent(Event{Action: ActionSlim, Path: f.Path, Result: "dry-run",
-			Reason: "would remove " + strings.Join(targets, ", "), Forced: plan.Forced})
+			Reason: "would have " + slimmedWhat(res), Forced: plan.Forced})
 		return res, nil
 	}
-	if len(targets) == 0 {
+	if len(targets) == 0 && db == "" {
 		why := "nothing slimmable"
 		if len(res.Skipped) > 0 {
 			why += ": " + strings.Join(res.Skipped, "; ")
@@ -72,6 +93,15 @@ func Slim(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Exec
 	}
 
 	var failures []string
+	// The database first: deleting dirs touches their parents' mtimes, and the
+	// worktree would read as just used.
+	if db != "" {
+		if err := drop.run(ctx, db); err != nil {
+			failures = append(failures, err.Error())
+		} else {
+			res.Database = db
+		}
+	}
 	for _, rel := range targets {
 		full := filepath.Join(fresh.Path, rel)
 		freed, _ := OwnBytes(full)
@@ -84,7 +114,7 @@ func Slim(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Exec
 	}
 
 	ev := Event{Action: ActionSlim, Path: f.Path, Result: "ok", FreedBytes: res.FreedBytes, Forced: plan.Forced,
-		Reason: "removed " + strings.Join(res.Removed, ", ")}
+		Reason: slimmedWhat(res)}
 	var err error
 	if len(failures) > 0 {
 		err = errors.New(strings.Join(failures, "; "))
@@ -103,6 +133,8 @@ func Slim(ctx context.Context, env *Env, f *Facts, plan Plan, s Settings, o Exec
 		})
 	} else if err != nil {
 		recordOutcome(env, f.Path, ActionSlim, err.Error(), nil)
+	} else {
+		recordOutcome(env, f.Path, ActionSlim, "", nil) // only the database went
 	}
 	return res, err
 }
@@ -164,7 +196,22 @@ func slimSummary(r *SlimResult) string {
 	if r == nil {
 		return ""
 	}
-	return fmt.Sprintf("removed %s (%s)", strings.Join(r.Removed, ", "), humanBytes(r.FreedBytes))
+	return fmt.Sprintf("%s (%s)", slimmedWhat(r), humanBytes(r.FreedBytes))
+}
+
+// slimmedWhat names what went: "removed node_modules, .vite; dropped database dev_x".
+func slimmedWhat(r *SlimResult) string {
+	var parts []string
+	if len(r.Removed) > 0 {
+		parts = append(parts, "removed "+strings.Join(r.Removed, ", "))
+	}
+	if r.Database != "" {
+		parts = append(parts, "dropped database "+r.Database)
+	}
+	if len(parts) == 0 {
+		return "removed nothing"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // humanBytes renders 1.2 GB / 340 MB / 12 KB.

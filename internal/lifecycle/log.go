@@ -11,7 +11,7 @@ import (
 // ~/.local/state/conductor/lifecycle.log, JSONL.
 type Event struct {
 	Time   time.Time `json:"time"`
-	Action Action    `json:"action"` // slim | needs-you-snapshot | retire | revive | hydrate
+	Action Action    `json:"action"` // slim | needs-you-snapshot | retire | revive | hydrate | drop-database | …
 	Path   string    `json:"path"`
 	// Result: ok | skipped | failed | dry-run.
 	Result     string `json:"result"`
@@ -27,6 +27,11 @@ type Event struct {
 const (
 	ActionRevive  Action = "revive"
 	ActionHydrate Action = "hydrate"
+	// ActionDropDB / ActionRestoreDB: a worktree's remote dev database.
+	ActionDropDB    Action = "drop-database"
+	ActionRestoreDB Action = "restore-database"
+	// ActionReleaseOrphan: a registered worktree whose directory is gone.
+	ActionReleaseOrphan Action = "release-orphan"
 )
 
 // LogEvent appends one event and fsyncs. A log write that fails is returned so

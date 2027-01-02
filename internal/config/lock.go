@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -64,4 +66,26 @@ func AcquireLock(name string, timeout time.Duration) (func(), error) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// LockHeld reports whether a live process holds the named lock. A lock left
+// behind by a process that has since died is removed, so the next AcquireLock
+// gets it at once instead of waiting for it to age out — which matters for
+// locks held across minutes of work, whose age limit is just as long.
+func LockHeld(name string) bool {
+	dir, err := ConductorDir()
+	if err != nil {
+		return false
+	}
+	path := filepath.Join(dir, name+".lock")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 || processAlive(pid) {
+		return true // the pid may not be written yet
+	}
+	_ = os.Remove(path)
+	return false
 }
