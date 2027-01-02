@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,6 +38,9 @@ type HydrateResult struct {
 	Installed bool   `json:"installed"`
 	Command   string `json:"command,omitempty"` // e.g. "bun install"
 	Skipped   string `json:"skipped,omitempty"` // why nothing ran
+	// Database is the remote dev database cloned again (in a dry run, that
+	// would be), "" when there was none to restore.
+	Database string `json:"database,omitempty"`
 }
 
 // hydrateTimeout bounds one install. Long, because a cold install of a big
@@ -120,11 +124,13 @@ func hasAnyLockfile(path string) bool {
 	return false
 }
 
-// Hydrate reinstalls dependencies in a slimmed worktree: idempotent and a fast
-// no-op when node_modules exists. Acts only inside a linked worktree, never in
-// a repo root; with RequireSlimmed only on a worktree the lifecycle slimmed.
-// Uses the tracked lockfile's package manager (bun.lock/bun.lockb → bun
-// install, preferred over any other). Marks the entry HydratedAt and active.
+// Hydrate brings back what Slim took from a worktree: its dependencies, and its
+// remote dev database when that was dropped. Idempotent and a fast no-op when
+// node_modules exists and the database was never dropped. Acts only inside a
+// linked worktree, never in a repo root; with RequireSlimmed only on a worktree
+// the lifecycle slimmed. Uses the tracked lockfile's package manager
+// (bun.lock/bun.lockb → bun install, preferred over any other). Marks the entry
+// HydratedAt and active.
 func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*HydrateResult, error) {
 	if path == "" {
 		wd, err := os.Getwd()
@@ -144,20 +150,28 @@ func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*Hyd
 		}
 		return res, nil
 	}
+	// Each half is attempted whatever became of the other.
+	db, dbErr := restoreDatabase(ctx, env, top, o)
+	res.Database = db
+	return res, errors.Join(dbErr, hydrateDeps(ctx, env, top, res, o))
+}
+
+// hydrateDeps is the dependency half of Hydrate; it fills in res.
+func hydrateDeps(ctx context.Context, env *Env, top string, res *HydrateResult, o HydrateOptions) error {
 	if o.RequireSlimmed && !hasAnyLockfile(top) {
 		res.Skipped = "no lockfile"
-		return res, nil
+		return nil
 	}
 
 	inv, err := env.LoadInventory()
 	if err != nil && o.RequireSlimmed {
-		return res, err
+		return err
 	}
 	en := inv.Get(top)
 	if hydrateInFlight(top) {
 		if o.RequireSlimmed {
 			res.Skipped = "an install is already running"
-			return res, nil
+			return nil
 		}
 		// A person asked: wait for the running install rather than call a
 		// half-written node_modules "present".
@@ -170,31 +184,31 @@ func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*Hyd
 	}
 	if !depsMissing(top, en) {
 		res.Skipped = "dependencies present"
-		return res, nil
+		return nil
 	}
 	if o.RequireSlimmed && !en.Slimmed() {
 		res.Skipped = "not slimmed by the lifecycle"
-		return res, nil
+		return nil
 	}
 
 	lockfile, argv, err := installerFor(ctx, top)
 	if err != nil {
-		return res, fmt.Errorf("read lockfiles: %w", err)
+		return fmt.Errorf("read lockfiles: %w", err)
 	}
 	if argv == nil {
 		res.Skipped = "no tracked lockfile"
-		return res, nil
+		return nil
 	}
 	res.Command = strings.Join(argv, " ")
 	if o.Exec.DryRun {
 		res.Skipped = "dry run"
 		_ = env.LogEvent(Event{Action: ActionHydrate, Path: top, Result: "dry-run", Reason: res.Command + " (" + lockfile + ")"})
-		return res, nil
+		return nil
 	}
 	if paused, _ := env.Paused(); paused && o.RequireSlimmed {
 		// The automatic paths stop while paused; a person asking by hand
 		// (manual command, revive) still gets their dependencies back.
-		return res, ErrPaused
+		return ErrPaused
 	}
 
 	// One install per worktree at a time: two sessions starting together, or
@@ -202,7 +216,7 @@ func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*Hyd
 	// same node_modules. The loser waits, then finds nothing to do.
 	release, err := config.AcquireLock(hydrateLockName(top), hydrateTimeout)
 	if err != nil {
-		return res, err
+		return err
 	}
 	defer release()
 	if inv2, err := env.LoadInventory(); err == nil {
@@ -211,14 +225,14 @@ func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*Hyd
 	if !depsMissing(top, en) {
 		res.Skipped = "dependencies present (installed concurrently)"
 		res.Command = ""
-		return res, nil
+		return nil
 	}
 
 	bin, err := exec.LookPath(argv[0])
 	if err != nil {
 		err = fmt.Errorf("%s not on PATH: %w", argv[0], err)
 		_ = env.LogEvent(Event{Action: ActionHydrate, Path: top, Result: "failed", Error: err.Error()})
-		return res, err
+		return err
 	}
 	ictx, cancel := context.WithTimeout(ctx, hydrateTimeout)
 	defer cancel()
@@ -245,7 +259,7 @@ func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*Hyd
 			e.LastAction, e.LastActionAt, e.LastError = ActionHydrate, env.Now().UTC(), err.Error()
 			return nil
 		})
-		return res, err
+		return err
 	}
 	res.Installed = true
 	now := env.Now().UTC()
@@ -257,9 +271,9 @@ func Hydrate(ctx context.Context, env *Env, path string, o HydrateOptions) (*Hyd
 		e.LastAction, e.LastActionAt, e.LastError = ActionHydrate, now, ""
 		return nil
 	}); err != nil {
-		return res, fmt.Errorf("installed, but could not update the inventory: %w", err)
+		return fmt.Errorf("installed, but could not update the inventory: %w", err)
 	}
-	return res, nil
+	return nil
 }
 
 func hydrateLockName(top string) string {

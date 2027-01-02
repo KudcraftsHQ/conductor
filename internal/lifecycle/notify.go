@@ -29,11 +29,22 @@ type SweepSummary struct {
 	// Lines: one human line per action taken (for the CLI).
 	Lines      []string `json:"lines,omitempty"`
 	FreedBytes int64    `json:"freedBytes"`
+	// Orphans released, and how many remote dev databases went in all.
+	Orphans          []Orphan `json:"orphans,omitempty"`
+	DatabasesDropped int      `json:"databasesDropped,omitempty"`
 	// DiskFreed is the change in free space on the home filesystem across the
 	// pass: what was actually given back once bun-cache hardlinks are counted.
 	DiskFreed int64  `json:"diskFreed"`
 	Notified  bool   `json:"notified,omitempty"`
 	NotifyErr string `json:"notifyErr,omitempty"`
+}
+
+func (s *SweepSummary) addSlim(path string, r *SlimResult) {
+	s.Slimmed = append(s.Slimmed, path)
+	s.FreedBytes += r.FreedBytes
+	if r.Database != "" {
+		s.DatabasesDropped++
+	}
 }
 
 // NeedsYou is one worktree Hammas must look at before RetireAt.
@@ -47,7 +58,7 @@ type NeedsYou struct {
 
 // Quiet reports a pass with nothing worth telling Hammas.
 func (s *SweepSummary) Quiet() bool {
-	return len(s.Slimmed) == 0 && len(s.Retired) == 0 && len(s.NeedsYou) == 0 && len(s.Failed) == 0
+	return len(s.Slimmed) == 0 && len(s.Retired) == 0 && len(s.NeedsYou) == 0 && len(s.Failed) == 0 && len(s.Orphans) == 0
 }
 
 // ntfyEnvFile holds NTFY_URL (topic URL) and NTFY_TOKEN; read at send time.
@@ -111,6 +122,11 @@ func composeNotification(env *Env, sum *SweepSummary) (title, body, priority, ta
 	if len(sum.Slimmed) > 0 || len(sum.Retired) > 0 {
 		head = append(head, fmt.Sprintf("slimmed %d, retired %d, freed %s", len(sum.Slimmed), len(sum.Retired), gbString(freed)))
 	}
+	if n := sum.DatabasesDropped; n > 0 {
+		head = append(head, fmt.Sprintf("%d dev DBs dropped", n))
+	} else if n := len(sum.Orphans); n > 0 {
+		head = append(head, fmt.Sprintf("%d orphans released", n))
+	}
 	if n := len(sum.NeedsYou); n > 0 {
 		head = append(head, fmt.Sprintf("%d need you", n))
 	}
@@ -136,7 +152,10 @@ func composeNotification(env *Env, sum *SweepSummary) (title, body, priority, ta
 			b.WriteString("• " + it + "\n")
 		}
 	}
-	var fails, needs, retired, slimmed []string
+	var fails, needs, retired, slimmed, orphans []string
+	for _, o := range sum.Orphans {
+		orphans = append(orphans, strings.TrimSpace(o.Project+"/"+o.Name+" "+strings.Join(o.Databases, ", ")))
+	}
 	for _, f := range sum.Failed {
 		fails = append(fails, tildeIn(env, f))
 	}
@@ -156,7 +175,8 @@ func composeNotification(env *Env, sum *SweepSummary) (title, body, priority, ta
 	section("Failed", fails)
 	section("Needs you — unsaved work snapshotted to refs/graveyard, nothing pushed", needs)
 	section("Retired (revive: conductor wt revive <path>)", retired)
-	section("Slimmed (deps reinstall on wake)", slimmed)
+	section("Slimmed (deps and dev DB come back on wake)", slimmed)
+	section("Orphans released (worktree directory gone)", orphans)
 	body = b.String()
 	if len(body) > 3900 {
 		body = body[:3900] + "…"

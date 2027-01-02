@@ -30,7 +30,12 @@ func Gather(ctx context.Context, env *Env, cands []Candidate, inv *Inventory, op
 
 	// conductor.json entries by realpath.
 	registered := map[string]*ConductorRef{}
+	remoteDB := map[string]string{}
 	if env.Config != nil {
+		owners := dbOwners{}
+		if env.remoteDBs != nil {
+			owners = databaseOwners(env.Config)
+		}
 		for pname, p := range env.Config.Projects {
 			if p == nil {
 				continue
@@ -39,7 +44,14 @@ func Gather(ctx context.Context, env *Env, cands []Candidate, inv *Inventory, op
 				if w == nil || w.Path == "" {
 					continue
 				}
-				registered[realpath(w.Path)] = &ConductorRef{
+				path := realpath(w.Path)
+				if prev := registered[path]; prev != nil && !prev.Archived {
+					continue // registered twice: the live entry is the one in use
+				}
+				if env.remoteDBs != nil {
+					remoteDB[path] = slimmableDB(env.remoteDBs, owners, pname, wname, p, w)
+				}
+				registered[path] = &ConductorRef{
 					Project:     pname,
 					Name:        wname,
 					ProjectPath: p.Path,
@@ -59,6 +71,7 @@ func Gather(ctx context.Context, env *Env, cands []Candidate, inv *Inventory, op
 		out[i] = f
 		f.Entry = inv.Get(f.Path)
 		f.Conductor = registered[f.Path]
+		f.RemoteDB = remoteDB[f.Path]
 		if threadErr != nil {
 			f.ThreadErr = threadErr.Error()
 		} else {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/hammashamzah/conductor/internal/config"
 	"github.com/hammashamzah/conductor/internal/database"
+	"github.com/hammashamzah/conductor/internal/lifecycle"
 	"github.com/hammashamzah/conductor/internal/store"
 	"github.com/spf13/cobra"
 )
@@ -566,6 +567,10 @@ var databaseReinstantiateCmd = &cobra.Command{
 				return fmt.Errorf("cloned %s but could not record it on the worktree: %w", dbName, err)
 			}
 			fmt.Println("  Recorded on the worktree. Re-run its setup (conductor adopt --reprovision) so .env picks it up.")
+		}
+
+		if err := lifecycle.ForgetDatabaseDrop(worktree.Path); err != nil {
+			fmt.Printf("  Warning: could not update the lifecycle inventory: %v\n", err)
 		}
 
 		fmt.Printf("\n✓ Database reinstantiated: %s\n", dbName)

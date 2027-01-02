@@ -43,6 +43,18 @@ type Entry struct {
 	// HydratedAt: when deps were last reinstalled (clears the slim mark).
 	HydratedAt time.Time `json:"hydratedAt,omitempty"`
 
+	// Remote dev database: DatabaseDropped is set by Slim once the drop has
+	// succeeded and cleared by Hydrate once it is cloned again.
+	DatabaseDropped   bool      `json:"databaseDropped,omitempty"`
+	DatabaseDroppedAt time.Time `json:"databaseDroppedAt,omitempty"`
+	// DatabaseDropStartedAt / DatabaseCloneStartedAt mark one in progress. Left
+	// behind, they mean it was cut short and the server has to be asked.
+	DatabaseDropStartedAt  time.Time `json:"databaseDropStartedAt,omitempty"`
+	DatabaseCloneStartedAt time.Time `json:"databaseCloneStartedAt,omitempty"`
+	// DatabaseRestoredAt: when Hydrate last cloned it; it is not dropped again
+	// until slimAfter has passed.
+	DatabaseRestoredAt time.Time `json:"databaseRestoredAt,omitempty"`
+
 	// Needs-you: the snapshot taken and when Hammas was told (once).
 	SnapshotSHA        string    `json:"snapshotSha,omitempty"`
 	SnapshotRef        string    `json:"snapshotRef,omitempty"`
@@ -66,6 +78,17 @@ type Entry struct {
 // Slimmed reports a slim mark newer than the last hydrate.
 func (e *Entry) Slimmed() bool {
 	return e != nil && !e.SlimmedAt.IsZero() && e.SlimmedAt.After(e.HydratedAt)
+}
+
+// DatabasePending reports that the worktree's remote database was dropped, or
+// may have been, and has to be looked at before the worktree is used.
+func (e *Entry) DatabasePending() bool {
+	return e != nil && (e.DatabaseDropped || !e.DatabaseDropStartedAt.IsZero())
+}
+
+func (e *Entry) clearDatabaseMarks() {
+	e.DatabaseDropped, e.DatabaseDroppedAt = false, time.Time{}
+	e.DatabaseDropStartedAt, e.DatabaseCloneStartedAt = time.Time{}, time.Time{}
 }
 
 // LoadInventory reads the inventory; a missing file is an empty inventory.

@@ -344,7 +344,7 @@ func runPgDumpWithProgressCtx(ctx context.Context, connStr string, outputPath st
 
 	// Exclude data for specified tables (but keep schema)
 	for _, table := range excludedTables {
-		args = append(args, "--exclude-table-data="+table)
+		args = append(args, "--exclude-table-data="+tableDataPattern(table))
 	}
 
 	cmd := exec.CommandContext(ctx, "pg_dump", args...)

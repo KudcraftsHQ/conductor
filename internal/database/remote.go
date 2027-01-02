@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // RemoteCloneForWorktree creates a dev database on the remote server via SSH
@@ -78,32 +79,74 @@ func RemoteCloneForWorktree(ctx context.Context, sshHost, cloneURL, devURL, targ
 
 // execSSHSQL executes a SQL command on the remote server via SSH
 func execSSHSQL(ctx context.Context, sshHost, dbURL, sql string) error {
-	// Build psql command to run on remote
-	psqlCmd := fmt.Sprintf(`psql "%s" -c %q`, dbURL, sql)
+	_, err := runSSHPsql(ctx, sshHost, dbURL, sql)
+	return err
+}
+
+// runSSHPsql runs one SQL statement with psql on the remote server and returns
+// its bare output (no headers, no alignment).
+func runSSHPsql(ctx context.Context, sshHost, dbURL, sql string) (string, error) {
+	psqlCmd := fmt.Sprintf(`psql -X %s -A -t -c %s`, shellQuote(dbURL), shellQuote(sql))
 
 	cmd := exec.CommandContext(ctx, "ssh", sshHost, psqlCmd)
 
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w: %s", err, stderr.String())
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
-	return nil
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+// shellQuote quotes s for a POSIX shell. ssh hands its command to the remote
+// user's shell, so anything not single-quoted there is expanded or has its own
+// quotes stripped before the program sees it.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// tableDataPattern turns a configured table name into a pg_dump table pattern
+// that matches exactly that table.
+//
+// pg_dump reads these options as patterns and, like psql, folds unquoted
+// letters to lower case: FunnelSession matches a table called funnelsession,
+// which does not exist, and the data is dumped after all, without an error. So
+// a plain name is double-quoted, and qualified with public when it names no
+// schema. A name already quoted, or one with a wildcard, is the caller's own
+// pattern and passes through.
+func tableDataPattern(table string) string {
+	table = strings.TrimSpace(table)
+	if table == "" || strings.ContainsAny(table, `"*?`) {
+		return table
+	}
+	schema, name := "public", table
+	if i := strings.IndexByte(table, '.'); i >= 0 {
+		schema, name = table[:i], table[i+1:]
+	}
+	if schema == "" || name == "" || strings.Contains(name, ".") {
+		return table
+	}
+	if schema != strings.ToLower(schema) || strings.Contains(schema, "-") {
+		schema = `"` + schema + `"`
+	}
+	return schema + `."` + name + `"`
 }
 
 // cloneViaSSH clones a database using pg_dump | psql executed on the remote server
 func cloneViaSSH(ctx context.Context, sshHost, sourceURL, targetURL string, excludeTables []string) error {
 	// Build pg_dump command with exclude options
 	// Use pg_dump 17 explicitly to support PostgreSQL 16+ servers
-	dumpCmd := fmt.Sprintf(`/usr/lib/postgresql/17/bin/pg_dump "%s" --no-owner --no-acl`, sourceURL)
+	dumpCmd := fmt.Sprintf(`/usr/lib/postgresql/17/bin/pg_dump %s --no-owner --no-acl`, shellQuote(sourceURL))
 	for _, table := range excludeTables {
-		dumpCmd += fmt.Sprintf(` --exclude-table-data=%q`, table)
+		if pattern := tableDataPattern(table); pattern != "" {
+			dumpCmd += " --exclude-table-data=" + shellQuote(pattern)
+		}
 	}
 
 	// Build the full command: pg_dump | psql
-	fullCmd := fmt.Sprintf(`%s | psql "%s" -q`, dumpCmd, targetURL)
+	fullCmd := fmt.Sprintf(`%s | psql %s -q`, dumpCmd, shellQuote(targetURL))
 
 	cmd := exec.CommandContext(ctx, "ssh", sshHost, fullCmd)
 
@@ -244,7 +287,7 @@ func cloneViaPipe(ctx context.Context, sourceURL, targetURL string, excludeTable
 
 	// Add exclude table data options
 	for _, table := range excludeTables {
-		dumpArgs = append(dumpArgs, "--exclude-table-data="+table)
+		dumpArgs = append(dumpArgs, "--exclude-table-data="+tableDataPattern(table))
 	}
 
 	dumpCmd := exec.CommandContext(ctx, "pg_dump", dumpArgs...)
@@ -288,10 +331,22 @@ func cloneViaPipe(ctx context.Context, sourceURL, targetURL string, excludeTable
 	return nil
 }
 
-// RemoteDropDatabase drops a database on the remote server via SSH
+// dropAttempts is how often RemoteDropDatabase tries, and dropBackoff how long
+// it waits before the second and third try.
+const dropAttempts = 3
+
+var dropBackoff = [dropAttempts - 1]time.Duration{time.Second, 3 * time.Second}
+
+// RemoteDropDatabase drops a database on the remote server via SSH. It
+// succeeds when the database does not exist, retries what may pass (a dropped
+// connection, a session that reconnected), and returns an error only when the
+// database may still be there.
 func RemoteDropDatabase(ctx context.Context, sshHost, devURL, dbName string) error {
 	if sshHost == "" {
 		return fmt.Errorf("sshHost is required for remote mode")
+	}
+	if dbName == "" || strings.ContainsAny(dbName, `"'\`) {
+		return fmt.Errorf("invalid database name: %q", dbName)
 	}
 
 	devParsed, err := url.Parse(devURL)
@@ -301,11 +356,56 @@ func RemoteDropDatabase(ctx context.Context, sshHost, devURL, dbName string) err
 
 	adminURL := buildAdminURL(devParsed)
 
-	// FORCE terminates connections and drops in one statement. Terminating
-	// first and dropping after left a gap a connection pool reconnected in,
-	// which made the drop fail.
-	dropSQL := fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, dbName)
-	return execSSHSQL(ctx, sshHost, adminURL, dropSQL)
+	for attempt := 1; ; attempt++ {
+		err := dropRemoteOnce(ctx, sshHost, adminURL, dbName)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("drop database %s: %w (last error: %v)", dbName, ctx.Err(), err)
+		}
+		if attempt == dropAttempts || permanentDropError(err) {
+			return fmt.Errorf("drop database %s failed after %d attempt(s): %w", dbName, attempt, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("drop database %s: %w (last error: %v)", dbName, ctx.Err(), err)
+		case <-time.After(dropBackoff[attempt-1]):
+		}
+	}
+}
+
+// dropRemoteOnce is one attempt at a drop.
+//
+// FORCE terminates connections and drops in one statement. Terminating first
+// and dropping after leaves a gap a connection pool can reconnect in, so that
+// is only the fallback for a server older than PostgreSQL 13, which rejects
+// the FORCE option as a syntax error.
+func dropRemoteOnce(ctx context.Context, sshHost, adminURL, dbName string) error {
+	err := execSSHSQL(ctx, sshHost, adminURL, fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, dbName))
+	if err == nil || !strings.Contains(err.Error(), "syntax error") {
+		return err
+	}
+	terminateSQL := fmt.Sprintf(
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '%s' AND pid <> pg_backend_pid()`, dbName)
+	if err := execSSHSQL(ctx, sshHost, adminURL, terminateSQL); err != nil {
+		return fmt.Errorf("terminate connections: %w", err)
+	}
+	return execSSHSQL(ctx, sshHost, adminURL, fmt.Sprintf(`DROP DATABASE IF EXISTS %q`, dbName))
+}
+
+// permanentDropError reports an error another attempt cannot fix.
+func permanentDropError(err error) bool {
+	msg := err.Error()
+	for _, s := range []string{
+		"must be owner", "permission denied", "password authentication failed",
+		"cannot drop a template database", "command not found", "syntax error",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoteDBExists checks if a database exists on the remote server via SSH
@@ -319,21 +419,53 @@ func RemoteDBExists(ctx context.Context, sshHost, devURL, dbName string) (bool, 
 		return false, fmt.Errorf("invalid devUrl: %w", err)
 	}
 
-	adminURL := buildAdminURL(devParsed)
-
 	// Query to check if database exists
 	sql := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = '%s')`, dbName)
-	psqlCmd := fmt.Sprintf(`psql "%s" -t -c %q`, adminURL, sql)
-
-	cmd := exec.CommandContext(ctx, "ssh", sshHost, psqlCmd)
-
-	output, err := cmd.Output()
+	out, err := runSSHPsql(ctx, sshHost, buildAdminURL(devParsed), sql)
 	if err != nil {
 		return false, fmt.Errorf("failed to check database: %w", err)
 	}
+	return out == "t", nil
+}
 
-	// Output will be " t" or " f"
-	return strings.TrimSpace(string(output)) == "t", nil
+// RemoteDevDBs is the set of dev_* databases that exist on one server.
+type RemoteDevDBs map[string]bool
+
+// Has reports whether the server has the database. PostgreSQL silently cuts a
+// name to 63 bytes when it creates it, so a longer one is looked up that way.
+func (d RemoteDevDBs) Has(dbName string) bool { return d[TruncateDBName(dbName)] }
+
+// TruncateDBName returns the name PostgreSQL stores for dbName.
+func TruncateDBName(dbName string) string {
+	if len(dbName) > 63 {
+		return dbName[:63]
+	}
+	return dbName
+}
+
+// RemoteListDevDBs lists every dev_* database on the remote server with one
+// SSH call, for callers that would otherwise ask RemoteDBExists once per
+// worktree.
+func RemoteListDevDBs(ctx context.Context, sshHost, devURL string) (RemoteDevDBs, error) {
+	if sshHost == "" {
+		return nil, fmt.Errorf("sshHost is required for remote mode")
+	}
+	devParsed, err := url.Parse(devURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid devUrl: %w", err)
+	}
+	out, err := runSSHPsql(ctx, sshHost, buildAdminURL(devParsed),
+		`SELECT datname FROM pg_database WHERE starts_with(datname::text, 'dev_')`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list databases: %w", err)
+	}
+	dbs := RemoteDevDBs{}
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			dbs[name] = true
+		}
+	}
+	return dbs, nil
 }
 
 // buildAdminURL builds an admin URL (connecting to postgres database) from a parsed URL

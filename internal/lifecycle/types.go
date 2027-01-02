@@ -149,6 +149,10 @@ type Facts struct {
 
 	// --- conductor ---
 	Conductor *ConductorRef `json:"conductor,omitempty"`
+	// RemoteDB is the worktree's own dev_* database, set only when the server
+	// was asked (PassOptions.RemoteDBs) and has it, and no other worktree
+	// uses it. "" means there is nothing to drop, or it is not known.
+	RemoteDB string `json:"remoteDb,omitempty"`
 	// Entry is what the inventory remembers from earlier passes (nil if new).
 	Entry *Entry `json:"entry,omitempty"`
 

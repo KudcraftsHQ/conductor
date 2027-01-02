@@ -134,12 +134,12 @@ func SyncToGoldenDB(ctx context.Context, sourceURL string, localURL string, proj
 
 	// Add exclusions (fully excluded tables)
 	for _, table := range excludedTables {
-		dumpArgs = append(dumpArgs, "--exclude-table-data="+table)
+		dumpArgs = append(dumpArgs, "--exclude-table-data="+tableDataPattern(table))
 	}
 
 	// Also exclude filtered tables from main dump (we'll copy them separately with WHERE)
 	for table := range filteredTables {
-		dumpArgs = append(dumpArgs, "--exclude-table-data="+table)
+		dumpArgs = append(dumpArgs, "--exclude-table-data="+tableDataPattern(table))
 	}
 
 	// Build psql args

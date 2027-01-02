@@ -2,6 +2,7 @@ package t3watch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -492,7 +493,7 @@ func (w *Watcher) apply(cfg *config.Config, decision Decision) {
 			return
 		}
 		if err := manager.ReleaseResources(worktree.Project, worktree.Name); err != nil {
-			w.logf("could not hibernate %s: %v", worktree.Key(), err)
+			w.logReleaseError("hibernate", worktree, err)
 		}
 
 	case ActionWake:
@@ -525,7 +526,7 @@ func (w *Watcher) apply(cfg *config.Config, decision Decision) {
 		// to destroy commits.
 		if !worktree.Hibernated {
 			if err := manager.ReleaseResources(worktree.Project, worktree.Name); err != nil {
-				w.logf("could not release %s: %v", worktree.Key(), err)
+				w.logReleaseError("release", worktree, err)
 			}
 		}
 		if err := manager.RemoveTree(worktree.Project, worktree.Name); err != nil {
@@ -533,6 +534,17 @@ func (w *Watcher) apply(cfg *config.Config, decision Decision) {
 		}
 		t3.RemoveMarker(worktree.Path)
 	}
+}
+
+// logReleaseError tells a worktree that could not be released from one that was
+// released but for its remote database.
+func (w *Watcher) logReleaseError(verb string, worktree Worktree, err error) {
+	var dropErr *workspace.DatabaseDropError
+	if errors.As(err, &dropErr) {
+		w.logf("%v — `conductor wt gc` tries again", dropErr)
+		return
+	}
+	w.logf("could not %s %s: %v", verb, worktree.Key(), err)
 }
 
 // wakeFailure logs why a worktree could not be woken, once per distinct reason.

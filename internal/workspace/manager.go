@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -344,16 +345,38 @@ func (m *Manager) RunSetupAsync(projectName, worktreeName string, onComplete fun
 // explicit act (the TUI's orphaned-branch delete). The worktree entry remains
 // in config so logs can still be viewed.
 func (m *Manager) ArchiveWorktree(projectName, worktreeName string) error {
-	if err := m.ReleaseResources(projectName, worktreeName); err != nil {
+	// A database that would not drop is reported by ReleaseResources and
+	// retried by `conductor wt gc`; everything else is released, so the tree
+	// still goes.
+	var dropErr *DatabaseDropError
+	if err := m.ReleaseResources(projectName, worktreeName); err != nil && !errors.As(err, &dropErr) {
 		return err
 	}
 	return m.RemoveTree(projectName, worktreeName)
 }
 
+// DatabaseDropError says a worktree was released but a remote database it owns
+// could not be dropped, so it may still hold disk on the shared server.
+type DatabaseDropError struct {
+	Project, Worktree string
+	Databases         []string
+	Err               error
+}
+
+func (e *DatabaseDropError) Error() string {
+	return fmt.Sprintf("released %s/%s, but its remote database %s was not dropped: %v",
+		e.Project, e.Worktree, strings.Join(e.Databases, ", "), e.Err)
+}
+
+func (e *DatabaseDropError) Unwrap() error { return e.Err }
+
 // ReleaseResources frees everything a worktree consumes — its archive script
 // runs, its database is dropped, its tunnel and dev window are stopped and its
 // ports are returned — and leaves the working tree and branch exactly as they
 // are. This is hibernation: the worktree is woken again by Provision.
+//
+// A remote database that could not be dropped does not stop the rest: the
+// worktree is hibernated all the same and a *DatabaseDropError is returned.
 func (m *Manager) ReleaseResources(projectName, worktreeName string) error {
 	project, ok := m.config.GetProject(projectName)
 	if !ok {
@@ -391,7 +414,7 @@ func (m *Manager) ReleaseResources(projectName, worktreeName string) error {
 	}
 	_ = mux.Current().KillWindow(projectName, worktree.Branch)
 
-	m.dropDatabases(projectName, worktreeName, project, worktree)
+	dropErr := m.dropDatabases(projectName, worktreeName, project, worktree)
 
 	// Free the ports. The entry stays, marked hibernated, so the tree on disk
 	// is still recognised as this worktree when it is woken.
@@ -405,8 +428,14 @@ func (m *Manager) ReleaseResources(projectName, worktreeName string) error {
 		worktree.Ports = nil // Clear ports since they're freed
 	}
 
+	if dropErr != nil {
+		return dropErr // typed nil must not leak into the error interface
+	}
 	return nil
 }
+
+// remoteDropTimeout bounds one remote drop, its retries included.
+const remoteDropTimeout = 2 * time.Minute
 
 // dropDatabases drops every database this worktree owns.
 //
@@ -416,8 +445,25 @@ func (m *Manager) ReleaseResources(projectName, worktreeName string) error {
 // left its remote database behind for good once the entry was archived. A
 // recorded local name is dropped as well, since that database may exist too.
 // Failures are reported rather than swallowed: a database that silently
-// survives is disk on a shared server nobody will ever reclaim.
-func (m *Manager) dropDatabases(projectName, worktreeName string, project *config.Project, worktree *config.Worktree) {
+// survives is disk on a shared server nobody will ever reclaim. Remote ones
+// are also returned, so a caller never records a drop that did not happen.
+func (m *Manager) dropDatabases(projectName, worktreeName string, project *config.Project, worktree *config.Worktree) *DatabaseDropError {
+	var failed *DatabaseDropError
+	dropRemote := func(name string) {
+		ctx, cancel := context.WithTimeout(context.Background(), remoteDropTimeout)
+		defer cancel()
+		err := database.RemoteDropDatabase(ctx, project.Database.SSHHost, project.Database.DevURL, name)
+		if err == nil {
+			return
+		}
+		fmt.Fprintf(os.Stderr, "warning: could not drop remote database %s for %s/%s: %v\n", name, projectName, worktreeName, err)
+		if failed == nil {
+			failed = &DatabaseDropError{Project: projectName, Worktree: worktreeName}
+		}
+		failed.Databases = append(failed.Databases, name)
+		failed.Err = errors.Join(failed.Err, err)
+	}
+
 	remote := project.Database != nil && project.Database.Mode == config.DatabaseModeRemote && project.Database.SSHHost != ""
 	remoteName := ""
 	if remote {
@@ -430,36 +476,26 @@ func (m *Manager) dropDatabases(projectName, worktreeName string, project *confi
 		remoteName = ""
 	}
 	if remoteName != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		err := database.RemoteDropDatabase(ctx, project.Database.SSHHost, project.Database.DevURL, remoteName)
-		cancel()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not drop remote database %s for %s/%s: %v\n", remoteName, projectName, worktreeName, err)
-		}
+		dropRemote(remoteName)
 	}
 
 	name := worktree.DatabaseName
 	if name == "" || name == remoteName {
-		return
+		return failed
 	}
 	if strings.HasPrefix(name, "dev_") && remote {
-		if m.databaseUsedElsewhere(projectName, worktreeName, name) {
-			return
-		}
 		// A remote name other than its own (an older naming); drop it there.
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		err := database.RemoteDropDatabase(ctx, project.Database.SSHHost, project.Database.DevURL, name)
-		cancel()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not drop remote database %s for %s/%s: %v\n", name, projectName, worktreeName, err)
+		if !m.databaseUsedElsewhere(projectName, worktreeName, name) {
+			dropRemote(name)
 		}
-		return
+		return failed
 	}
 	if m.config.Defaults.LocalPostgresURL != "" && !strings.HasPrefix(name, "dev_") {
 		if err := dropWorktreeDB(m.config.Defaults.LocalPostgresURL, name); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not drop local database %s for %s/%s: %v\n", name, projectName, worktreeName, err)
 		}
 	}
+	return failed
 }
 
 // databaseUsedElsewhere reports whether any other worktree entry, in any

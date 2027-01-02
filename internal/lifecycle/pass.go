@@ -10,6 +10,9 @@ import (
 type PassOptions struct {
 	Gather GatherOptions
 	Force  bool
+	// RemoteDBs asks the remote servers which dev databases exist (one SSH call
+	// each), which planning a drop needs. Only a gc pass sets it.
+	RemoteDBs bool
 	// Paths restricts the pass to these worktrees (realpath'd); empty = all.
 	Paths []string
 }
@@ -23,6 +26,11 @@ type Pass struct {
 	Facts     []*Facts
 	Plans     []Plan // Plans[i] is for Facts[i]
 	Inventory *Inventory
+	// Orphans are registered worktrees whose directory is gone but whose
+	// database or ports are not. Nil unless RemoteDBs was set.
+	Orphans []Orphan
+	// RemoteErrs: servers that could not be listed; nothing on them is planned.
+	RemoteErrs []string
 }
 
 // PlanPass discovers, gathers and classifies. It writes nothing.
@@ -53,12 +61,20 @@ func PlanPass(ctx context.Context, env *Env, o PassOptions) (*Pass, error) {
 	}
 	paused, info := env.Paused()
 	now := env.Now()
+	var orphans []Orphan
+	var remoteErrs []string
+	if o.RemoteDBs && env.Config != nil {
+		env.remoteDBs = listRemoteDBs(ctx, env.Config)
+		remoteErrs = env.remoteDBs.errorLines(env.Config)
+		orphans = findOrphans(env.Config, env.remoteDBs, o.Paths, now)
+	}
 	facts := Gather(ctx, env, cands, inv, o.Gather)
 	plans := make([]Plan, len(facts))
 	for i, f := range facts {
 		plans[i] = Classify(f, env.SettingsFor(f.RepoRoot), now, ClassifyOptions{Paused: paused, Force: o.Force})
 	}
-	return &Pass{At: now, Paused: paused, PauseInfo: info, Facts: facts, Plans: plans, Inventory: inv}, nil
+	return &Pass{At: now, Paused: paused, PauseInfo: info, Facts: facts, Plans: plans, Inventory: inv,
+		Orphans: orphans, RemoteErrs: remoteErrs}, nil
 }
 
 // Counts returns how many worktrees are in each state.
